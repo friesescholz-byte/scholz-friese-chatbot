@@ -250,191 +250,301 @@ async function getUrlsFromSitemap(baseUrl, maxUrls = 4) {
   }
 }
 __name(getUrlsFromSitemap, "getUrlsFromSitemap");
+function normalizeHttpUrl(rawUrl = "") {
+  let u = String(rawUrl || "").trim();
+  if (!u) return "";
+  if (!/^https?:\/\//i.test(u)) {
+    if (u.includes(".") && !u.includes(" ")) {
+      u = "https://" + u.replace(/^\/+/, "");
+    } else {
+      return "";
+    }
+  }
+  try {
+    const parsed = new URL(u);
+    if (!parsed.hostname || !parsed.hostname.includes(".")) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+__name(normalizeHttpUrl, "normalizeHttpUrl");
+
+const VALID_KREISE_LOWER = new Set([
+  "nienburg", "nienburg/weser", "nienburg (weser)", "diepholz", "verden", "hildesheim",
+  "schaumburg", "minden-lübbecke", "heidekreis", "hannover", "region hannover",
+  "hameln-pyrmont", "celle", "soltau-fallingbostel", "rotenburg", "rotenburg (wümme)",
+  "osterholz", "oldenburg", "cloppenburg", "vechta", "osnabrück", "stade", "harburg",
+  "lüneburg", "uelzen", "gifhorn", "peine", "wolfenbüttel", "helmstedt", "goslar",
+  "northeim", "göttingen", "holzminden", "cuxhaven", "wesermarsch", "ammerland",
+  "leer", "aurich", "wittmund", "friesland", "emsland", "grafschaft bentheim"
+]);
+
+function sanitizeAreaServed(areasList, cityFallback = "") {
+  const rawList = Array.isArray(areasList)
+    ? areasList
+    : (typeof areasList === "string" && areasList.trim() ? areasList.split(",").map(s => s.trim()) : []);
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    const val = String(item || "").replace(/\s+/g, " ").trim();
+    if (!val || val.length < 2) continue;
+    const lkMatch = val.match(/^landkreis\s+(.+)$/i);
+    if (lkMatch) {
+      const rest = lkMatch[1].trim().toLowerCase();
+      if (!VALID_KREISE_LOWER.has(rest)) {
+        continue;
+      }
+    }
+    const key = val.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(val);
+    }
+  }
+  if (out.length === 0 && cityFallback && String(cityFallback).trim()) {
+    out.push(String(cityFallback).trim());
+  }
+  return out;
+}
+__name(sanitizeAreaServed, "sanitizeAreaServed");
+
+function detectGeoRegion(address = {}) {
+  const countryRaw = String(address?.country || "DE").trim().toLowerCase();
+  if (countryRaw === "at" || countryRaw.includes("österreich") || countryRaw.includes("austria")) return "AT";
+  if (countryRaw === "ch" || countryRaw.includes("schweiz") || countryRaw.includes("switzerland")) return "CH";
+  if (countryRaw && countryRaw !== "de" && !countryRaw.includes("deutschland") && !countryRaw.includes("germany")) {
+    return countryRaw.length === 2 ? countryRaw.toUpperCase() : "DE";
+  }
+  const plz = String(address?.postalCode || "").trim();
+  if (/^(26|27|29|30|31|37|38|49)\d{3}$/.test(plz)) return "DE-NI";
+  if (/^28\d{3}$/.test(plz)) return "DE-HB";
+  if (/^20\d{3}|21\d{3}|22\d{3}$/.test(plz)) return "DE-HH";
+  if (/^(32|33|40|41|42|44|45|46|47|48|50|51|52|53|57|58|59)\d{3}$/.test(plz)) return "DE-NW";
+  if (/^(10|12|13|14)\d{3}$/.test(plz)) return "DE-BE";
+  if (/^(80|81|82|83|84|85|86|87|88|89|90|91|92|93|94|95|96|97)\d{3}$/.test(plz)) return "DE-BY";
+  if (/^(70|71|72|73|74|75|76|77|78|79)\d{3}$/.test(plz)) return "DE-BW";
+  if (/^(34|35|36|60|61|63|64|65)\d{3}$/.test(plz)) return "DE-HE";
+  return "DE";
+}
+__name(detectGeoRegion, "detectGeoRegion");
+
+function extractAiJsonObject(res) {
+  if (!res) return null;
+  const candidate = res.response !== void 0
+    ? res.response
+    : (res.output_text !== void 0
+      ? res.output_text
+      : (res.choices && res.choices[0] && res.choices[0].message ? res.choices[0].message.content : null));
+  if (!candidate) return null;
+  if (typeof candidate === "object" && !Array.isArray(candidate)) {
+    return candidate;
+  }
+  let raw = String(candidate).trim();
+  raw = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+  const firstBrace = raw.indexOf("{");
+  const lastBrace = raw.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace !== -1 && lastBrace > firstBrace) {
+    raw = raw.substring(firstBrace, lastBrace + 1);
+  }
+  return JSON.parse(raw);
+}
+__name(extractAiJsonObject, "extractAiJsonObject");
+
 async function generateTenantProfileWithAI(env, tenant) {
   if (!env.AI) throw new Error("AI binding missing");
+  const safeMainUrl = normalizeHttpUrl(tenant.websiteUrl || "");
   let websiteSnippet = "";
-  if (tenant.websiteUrl) {
+  if (safeMainUrl) {
     try {
-      let urlsToScan = await getUrlsFromSitemap(tenant.websiteUrl, 4);
+      let urlsToScan = await getUrlsFromSitemap(safeMainUrl, 3);
       if (tenant.productLinks && tenant.productLinks.length > 0) {
-        urlsToScan = [...urlsToScan, ...tenant.productLinks].slice(0, 10);
+        urlsToScan = [...urlsToScan, ...tenant.productLinks].slice(0, 6);
       }
-      const scanPromises = urlsToScan.map((url) => fetchMarkdownViaJina(env, url));
+      const scanPromises = urlsToScan.map((u) => fetchMarkdownViaJina(env, u));
       const results = await Promise.all(scanPromises);
-      websiteSnippet = results.filter(Boolean).join("\n\n--- N\xC4CHSTE SEITE ---\n\n");
+      websiteSnippet = results.filter(Boolean).join("\n\n--- NÄCHSTE SEITE ---\n\n");
       if (websiteSnippet.trim().length < 50) {
-        console.log("[SCAN] Jina hat versagt, nutze schnellen HTML-Fallback...");
-        const fbRes = await fetch(tenant.websiteUrl, { method: "GET" });
-        if (fbRes.ok) {
-          const html = await fbRes.text();
-          websiteSnippet = fallbackHtmlExtract(html);
+        const ctrl = new AbortController();
+        const tid = setTimeout(() => ctrl.abort(), 5000);
+        try {
+          const fbRes = await fetch(safeMainUrl, { method: "GET", signal: ctrl.signal });
+          if (fbRes.ok) {
+            const html = await fbRes.text();
+            websiteSnippet = fallbackHtmlExtract(html);
+          }
+        } finally {
+          clearTimeout(tid);
         }
       }
-      if (websiteSnippet.length > 12e3) {
-        websiteSnippet = websiteSnippet.slice(0, 12e3);
+      if (websiteSnippet.length > 7500) {
+        websiteSnippet = websiteSnippet.slice(0, 7500);
       }
     } catch (_) {
     }
   }
   const lang = tenant.language || "de";
-  const systemPrompt = lang === "en" ? "You are a SaaS assistant that creates structured chatbot + SEO knowledge for a company. Your outputs must be compact, structured and safe for a mid-sized LLM (no huge walls of text)." : "Du bist ein SaaS-Assistent, der strukturiertes Chatbot- und SEO-Wissen f\xFCr ein Unternehmen erzeugt. Deine Antworten sollen kompakt, klar strukturiert und f\xFCr ein mittelgro\xDFes LLM geeignet sein (keine Monstertexte).";
+  const systemPrompt = lang === "en"
+    ? "You are a SaaS assistant generating clean structured JSON for a company's chatbot knowledge base and local SEO metadata. Output strictly valid JSON, never invent placeholders like [Phone] or [Email]."
+    : "Du bist ein SaaS-Assistent, der sauberes JSON für das Chatbot-Wissen und die Local-SEO-Metadaten eines Unternehmens erzeugt. Antworte ausschließlich mit gültigem JSON und erfinde niemals Platzhalter wie [Telefonnummer] oder [E-Mail].";
   const socials = tenant.socialLinks || {};
   const address = tenant.address || {};
+  const cleanAreas = sanitizeAreaServed(tenant.areaServed, address.city);
   const shortDescription = (tenant.knowledgeText || "").toString().trim();
   const companyInfo = [
     "Name: " + (tenant.companyName || "-"),
     "Branche: " + (tenant.industry || "-"),
-    "Website: " + (tenant.websiteUrl || "-"),
+    "Website: " + (safeMainUrl || "-"),
     "Bot-Name: " + (tenant.botName || "-"),
-    // --- NEU: Wir geben der KI hier die Logo-URL mit ---
-    "Logo-URL: " + (tenant.logoUrl || tenant.avatarUrl || "-"),
+    "Öffentliche Telefonnummer: " + (tenant.phone || "-"),
+    "Öffentliche E-Mail: " + (tenant.publicEmail || tenant.notifyEmail || "-"),
+    "Einzugsgebiete: " + (cleanAreas.join(", ") || "-"),
+    "Adresse: " + [address.street, address.postalCode, address.city, address.country].filter(Boolean).join(", "),
+    "Öffnungszeiten: " + (tenant.openingHours || "-"),
+    "Social Links: " + (Object.entries(socials).filter((p) => p[1]).map((p) => p[0] + ": " + p[1]).join(", ") || "keine"),
     "",
-    "\xD6ffentliche Telefonnummer: " + (tenant.phone || "-"),
-    "\xD6ffentliche E-Mail: " + (tenant.publicEmail || tenant.notifyEmail || "-"),
+    "KURZBESCHREIBUNG DES UNTERNEHMENS:",
+    shortDescription.slice(0, 3000) || "-",
     "",
-    "Adresse:",
-    "  Stra\xDFe: " + (address.street || "-"),
-    "  PLZ: " + (address.postalCode || "-"),
-    "  Ort: " + (address.city || "-"),
-    "  Land: " + (address.country || "-"),
-    "",
-    "\xD6ffnungszeiten (Rohtext): " + (tenant.openingHours || "-"),
-    "",
-    "Social Links (nur vom Nutzer, nichts erfinden):",
-    Object.keys(socials).length ? Object.entries(socials).map((pair) => "  " + pair[0] + ": " + (pair[1] || "-")).join("\n") : "  (keine angegeben)",
-    "",
-    "KURZBESCHREIBUNG DES UNTERNEHMENS (vom Nutzer):",
-    shortDescription || "-",
-    "",
-    "WEBSITE-INHALT (aus HTML extrahiert):",
+    "WEBSITE-INHALT:",
     websiteSnippet || "-"
   ].join("\n");
-  let userPrompt;
-  if (lang === "en") {
-    userPrompt = `From the following information (SHORT_DESCRIPTION + WEBSITE_CONTENT + contact data), create a JSON object with this shape:
 
+  const userPrompt = lang === "en"
+    ? `From INFO below, create a valid JSON object matching this exact schema (NO nested structuredData object):
 {
-     "knowledgeText": string,
-     "services": [ { "key": string, "title": string, "aliases": [string], "followups": [string] } ],
-     "faqs": [ { "id": string, "patterns": [string], "answer": string } ],
-     "companyTerms": [string],
-     "greetingMessage": string,
-     "seo": {
-       "pageTitle": string,
-       "metaDescription": string,
-       "ogTitle": string,
-       "ogDescription": string,
-       "canonicalUrl": string,
-       "structuredData": object
-     }
-   }
-   
-Rules:
-- knowledgeText: 8\u201320 short sentences... (max 4000 chars).
-- services & faqs: extract real offerings and typical questions.
-- companyTerms: extract the 5-8 most important SEO keywords.
-- businessType: Identify the most specific Schema.org type (e.g. 'Restaurant', 'Hotel', 'Dentist', 'HVACBusiness', 'LegalService', 'FinancialService', 'DaySpa', 'Store', 'Organization', or fallback 'LocalBusiness').
-- seo.pageTitle: Max 60 characters. Put the most important keyword at the beginning, company name at the end.
-- seo.metaDescription: Max 155 characters. Must be engaging and end with a Call-to-Action (e.g. 'Contact us today').
-- seo.ogTitle/ogDescription: Catchy variants for social media sharing.
-- seo.canonicalUrl: use the main websiteUrl if valid.
-- seo.structuredData: A valid Schema.org JSON object (NOT a string). Set @type to the specific businessType. Include name, url, address, contactPoint, telephone (MUST be at the root level, use public phone number), image (absolute Logo-URL), priceRange (e.g. '\u20AC\u20AC' or '$$'), description (Write a detailed and engaging SEO description of 2 to 3 sentences, roughly 150-300 characters. Explicitly describe the company, its expertise, and its main services), and sameAs (ONLY provided social links).
-- Answer ONLY with valid JSON. No markdown wrappers, no explanations.
-
-INFO:
-` + companyInfo;
-  } else {
-    userPrompt = `Erzeuge aus den folgenden Informationen (KURZBESCHREIBUNG + WEBSITE-INHALT + Kontaktdaten) ein JSON-Objekt mit dieser Struktur:
-
-{
-     "knowledgeText": string,
-     "services": [ { "key": string, "title": string, "aliases": [string], "followups": [string] } ],
-     "faqs": [ { "id": string, "patterns": [string], "answer": string } ],
-     "companyTerms": [string],
-     "greetingMessage": string,
-     "businessType": string,
-     "seo": {
-       "pageTitle": string,
-       "metaDescription": string,
-       "ogTitle": string,
-       "ogDescription": string,
-       "canonicalUrl": string,
-       "structuredData": object
-     }
-   }
-   
-Regeln:
-- knowledgeText: 8\u201320 kurze S\xE4tze... (max 4000 Zeichen).
-- services & faqs: Echte Leistungen und Fragen extrahieren.
-- companyTerms: Extrahiere die 5-8 wichtigsten SEO-Keywords der Seite.
-- businessType: Bestimme den spezifischsten Schema.org-Typ (z.B. 'Restaurant', 'Hotel', 'Dentist', 'HVACBusiness', 'LegalService', 'FinancialService', 'DaySpa', 'Store', 'Organization' oder Fallback 'LocalBusiness').
-- seo.pageTitle: Max 60 Zeichen. Wichtigstes Keyword an den Anfang, Firmenname ans Ende (z.B. 'Keyword | Firmenname').
-- seo.metaDescription: Max 155 Zeichen. Klickstark formulieren und zwingend mit einem Call-to-Action beenden (z.B. 'Jetzt informieren!').
-- seo.ogTitle/ogDescription: Leicht abgewandelte, ansprechende Varianten f\xFCr Social Media.
-- seo.canonicalUrl: M\xF6glichst die Haupt-Website-URL.
-- seo.structuredData: Ein g\xFCltiges Schema.org JSON-Objekt (KEIN String!). Setze den @type auf den ermittelten businessType. Inkludiere name, url, address, contactPoint, telephone (muss zwingend auf oberster Ebene liegen, nutze die \xF6ffentliche Nummer), image (absolute Logo-URL), priceRange (z.B. '\u20AC\u20AC'), description (Schreibe eine ausf\xFChrliche, aussagekr\xE4ftige SEO-Beschreibung aus 2 bis 3 zusammenh\xE4ngenden S\xE4tzen, ca. 150-300 Zeichen. Erkl\xE4re detailliert das Unternehmen, die Expertise und nenne zwingend die Hauptdienstleistungen) und sameAs (NUR \xFCbergebene Social-Links).
-- Antworte NUR mit g\xFCltigem JSON. Keine Erkl\xE4rungen, keine Markdown-Bl\xF6cke.
-
-INFO:
-` + companyInfo;
-  }
-  const res = await env.AI.run(MODEL_ID, {
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt }
-    ],
-    max_tokens: 2500,
-    // <-- ERHÖHT! Gemma braucht mehr Tokens für viele Infos
-    temperature: 0.35,
-    top_p: 0.9
-  });
-  let raw = (res && (res.response || res.output_text || res.choices && res.choices[0] && res.choices[0].message && res.choices[0].message.content) || "").toString().trim();
-  const firstBrace = raw.indexOf("{");
-  const lastBrace = raw.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace !== -1) {
-    raw = raw.substring(firstBrace, lastBrace + 1);
-  }
-  try {
-    return JSON.parse(raw);
-  } catch (err) {
-    console.log("[AI-JSON-PARSING-ERROR] Output war:", raw);
-    return {
-      knowledgeText: shortDescription || "",
-      services: [],
-      faqs: [],
-      companyTerms: [],
-      greetingMessage: "",
-      businessType: "LocalBusiness",
-      seo: {
-        pageTitle: tenant.companyName || "",
-        metaDescription: "",
-        ogTitle: "",
-        ogDescription: "",
-        canonicalUrl: tenant.websiteUrl || "",
-        structuredData: ""
-      }
-    };
+  "knowledgeText": "8-15 factual sentences summarizing services, location, opening hours and contact options (max 3000 chars)",
+  "services": [ { "key": "slug", "title": "Service Name", "aliases": ["synonym"], "followups": ["Helpful follow-up question?"] } ],
+  "faqs": [ { "id": "faq_1", "patterns": ["Full user question?"], "answer": "Concrete factual answer using real contact details." } ],
+  "companyTerms": ["5-8 specific industry + local SEO keywords"],
+  "greetingMessage": "Friendly 1-2 sentence chatbot greeting",
+  "businessType": "Specific Schema.org @type e.g. Restaurant, Hotel, Dentist, FuneralHome, HVACBusiness, AutoRepair, Store, LegalService, Organization or LocalBusiness",
+  "seo": {
+    "pageTitle": "Primary Keyword in City | Company Name (max 60 chars)",
+    "metaDescription": "Compelling 130-155 char description mentioning services, location and a CTA",
+    "ogTitle": "Social headline (max 65 chars)",
+    "ogDescription": "Social sharing description (max 155 chars)"
   }
 }
+INFO:\n` + companyInfo
+    : `Erzeuge aus den folgenden INFO-Daten ein gültiges JSON-Objekt nach genau diesem Schema (KEIN verschachteltes structuredData-Objekt):
+{
+  "knowledgeText": "8-15 sachliche Sätze über Leistungen, Standort, Öffnungszeiten und Kontaktwege (max 3000 Zeichen)",
+  "services": [ { "key": "slug", "title": "Leistungsname", "aliases": ["Suchbegriff"], "followups": ["Rückfrage?"] } ],
+  "faqs": [ { "id": "faq_1", "patterns": ["Echte Kundenfrage?"], "answer": "Konkrete Antwort nur mit echten Daten (keine Platzhalter!)." } ],
+  "companyTerms": ["5-8 präzise Branchen- und Local-SEO-Keywords"],
+  "greetingMessage": "Freundliche Begrüßung in 1-2 Sätzen",
+  "businessType": "Spezifischster Schema.org @type z.B. Restaurant, Hotel, Dentist, FuneralHome, HVACBusiness, AutoRepair, HairSalon, HealthAndBeautyBusiness, LegalService, HomeAndConstructionBusiness, Organization oder LocalBusiness",
+  "seo": {
+    "pageTitle": "Hauptleistung in Ort | Firmenname (max 60 Zeichen)",
+    "metaDescription": "Klickstarke Beschreibung mit Hauptleistung, Ort und Call-to-Action (130-155 Zeichen)",
+    "ogTitle": "Ansprechender Social-Media-Titel (max 65 Zeichen)",
+    "ogDescription": "Ansprechende Social-Media-Beschreibung (max 155 Zeichen)"
+  }
+}
+INFO:\n` + companyInfo;
+
+  const attempts = [
+    { max_tokens: 1800, temperature: 0.2, useJsonMode: true, prompt: userPrompt },
+    { max_tokens: 1500, temperature: 0.1, useJsonMode: true, prompt: userPrompt.slice(0, 6000) }
+  ];
+
+  for (const att of attempts) {
+    try {
+      const aiParams = {
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: att.prompt }
+        ],
+        max_tokens: att.max_tokens,
+        temperature: att.temperature
+      };
+      if (att.useJsonMode) {
+        aiParams.response_format = { type: "json_object" };
+      }
+      const res = await env.AI.run(MODEL_ID, aiParams);
+      const parsed = extractAiJsonObject(res);
+      if (parsed && typeof parsed === "object" && parsed.seo && (parsed.seo.metaDescription || parsed.knowledgeText)) {
+        parsed._aiGeneratedOk = true;
+        return parsed;
+      }
+    } catch (err) {
+      console.log("[AI-JSON-RETRY-ERROR]", String(err));
+    }
+  }
+
+  return {
+    _aiGeneratedOk: false,
+    knowledgeText: shortDescription || "",
+    services: [],
+    faqs: [],
+    companyTerms: [],
+    greetingMessage: "",
+    businessType: "LocalBusiness",
+    seo: {
+      pageTitle: "",
+      metaDescription: "",
+      ogTitle: "",
+      ogDescription: "",
+      canonicalUrl: safeMainUrl
+    }
+  };
+}
 __name(generateTenantProfileWithAI, "generateTenantProfileWithAI");
+
+function buildDeterministicSeoMeta(tenant, p, cleanAreas) {
+  const cName = String(tenant.companyName || "").trim();
+  const industry = String(tenant.industry || "").trim();
+  const city = String(tenant.address?.city || (cleanAreas.length > 0 ? cleanAreas[0] : "")).trim();
+  const rawTitle = String(p?.seo?.pageTitle || "").trim();
+  let pageTitle = rawTitle;
+  if (!pageTitle || pageTitle.toLowerCase() === cName.toLowerCase()) {
+    if (industry && city && cName) {
+      pageTitle = `${industry} in ${city} | ${cName}`;
+    } else if (industry && cName) {
+      pageTitle = `${industry} | ${cName}`;
+    } else if (city && cName) {
+      pageTitle = `${cName} in ${city}`;
+    } else {
+      pageTitle = cName;
+    }
+  }
+  if (pageTitle.length > 68) {
+    pageTitle = cName && (industry + " | " + cName).length <= 68 ? `${industry} | ${cName}` : pageTitle.slice(0, 68);
+  }
+
+  let metaDesc = String(p?.metaDescription || p?.seo?.metaDescription || "").trim();
+  if (!metaDesc || metaDesc.length < 40) {
+    const rawKt = String(p?.knowledgeText || tenant.knowledgeText || "").replace(/\s+/g, " ").trim();
+    if (rawKt.length >= 45) {
+      let cut = rawKt.slice(0, 138);
+      const lastSpace = cut.lastIndexOf(" ");
+      if (lastSpace > 80) cut = cut.slice(0, lastSpace);
+      metaDesc = cut.replace(/[,;:\-–—]+$/, "").trim() + " – Jetzt informieren!";
+    } else if (cName) {
+      const locPart = city ? ` in ${city}` : "";
+      const indPart = industry ? ` – Ihr Partner für ${industry}` : "";
+      metaDesc = `${cName}${locPart}${indPart}. Persönliche Beratung, Leistungen & Kontakt direkt ansehen!`;
+    }
+  }
+  if (metaDesc.length > 160) {
+    let trimmed = metaDesc.slice(0, 159);
+    const sp = trimmed.lastIndexOf(" ");
+    if (sp > 100) trimmed = trimmed.slice(0, sp);
+    metaDesc = trimmed.replace(/[,;:\-–—]+$/, "").trim();
+    if (!/[.!?]$/.test(metaDesc) && metaDesc.length <= 159) metaDesc += ".";
+  }
+  const ogTitle = String(p?.seo?.ogTitle || pageTitle).trim().slice(0, 70);
+  const ogDescription = String(p?.seo?.ogDescription || metaDesc).trim().slice(0, 160);
+  const canonicalUrl = normalizeHttpUrl(p?.seo?.canonicalUrl || tenant.websiteUrl || "");
+  return { pageTitle, metaDescription: metaDesc, ogTitle, ogDescription, canonicalUrl };
+}
+__name(buildDeterministicSeoMeta, "buildDeterministicSeoMeta");
+
 function fixProductOffers(obj, defaultUrl) {
   if (!obj || typeof obj !== "object") return obj;
   if (Array.isArray(obj)) {
     return obj.map((item) => fixProductOffers(item, defaultUrl));
-  }
-  let type = obj["@type"] || obj.type || "";
-  if (type === "Product" || Array.isArray(type) && type.includes("Product")) {
-    if (!obj.offers && !obj.review && !obj.aggregateRating) {
-      let itemUrl = obj.url || defaultUrl || "";
-      if (itemUrl && typeof itemUrl === "string" && !itemUrl.startsWith("http")) itemUrl = "https://" + itemUrl;
-      obj.offers = {
-        "@type": "Offer",
-        "priceCurrency": "EUR",
-        "price": "Auf Anfrage",
-        "availability": "https://schema.org/InStock"
-      };
-      if (itemUrl) obj.offers["url"] = itemUrl;
-    }
   }
   for (let k in obj) {
     if (Object.prototype.hasOwnProperty.call(obj, k) && typeof obj[k] === "object" && obj[k] !== null) {
@@ -444,16 +554,18 @@ function fixProductOffers(obj, defaultUrl) {
   return obj;
 }
 __name(fixProductOffers, "fixProductOffers");
+
 function buildTenantKeywords(tenant, profile, areasList) {
   const p = profile || {};
   const t = tenant || {};
-  const areas = Array.isArray(areasList) ? areasList : (Array.isArray(t.areaServed) ? t.areaServed : []);
+  const areas = sanitizeAreaServed(areasList !== void 0 ? areasList : t.areaServed, t.address?.city);
   const primaryCity = String(t.address?.city || (areas.length > 0 ? areas[0] : "")).trim();
   const seen = new Set();
   const result = [];
   function addKw(val) {
     const clean = String(val || "").replace(/\s+/g, " ").trim();
     if (!clean || clean.length < 3 || clean.length > 75) return;
+    if (/\[[^\]]+\]/.test(clean)) return;
     const lower = clean.toLowerCase();
     if (seen.has(lower)) return;
     seen.add(lower);
@@ -466,35 +578,50 @@ function buildTenantKeywords(tenant, profile, areasList) {
       if (s && s.title && !/^Service\s+\d+$/i.test(s.title)) addKw(s.title);
     });
   }
-  const corpus = [
-    t.companyName || "",
+
+  const industryContext = [t.industry || "", t.companyName || "", p.businessType || ""].join(" ");
+  const fullCorpus = [
+    industryContext,
     p.seo?.pageTitle || "",
     p.seo?.metaDescription || "",
-    String(t.knowledgeText || p.knowledgeText || "").slice(0, 800)
+    String(t.knowledgeText || p.knowledgeText || "").slice(0, 700)
   ].join(" ");
+
   const domainCatalog = [
     "Heizung", "Wärmepumpe", "Sanitär", "Badsanierung", "Klimatechnik", "Lüftung", "Haustechnik", "Gebäudetechnik",
     "Bestattung", "Bestatter", "Bestattungsvorsorge", "Trauerbegleitung", "Trauerfeier",
     "Hotel", "Übernachtung", "Tagungshotel", "Restaurant", "Veranstaltungen",
     "Freie Trauung", "Freie Rednerin", "Traurednerin", "Hochzeitsrede",
     "Zahnarzt", "Zahnarztpraxis", "Prophylaxe", "Implantologie", "Zahnersatz",
-    "Medizintechnik", "Praxisbedarf", "Sprechstundenbedarf",
+    "Medizintechnik", "Praxisbedarf", "Sprechstundenbedarf", "Pflaster", "Wundverbände",
     "Immobilien", "Immobilienmakler", "Hausverkauf", "Immobilienbewertung",
     "Fahrzeugaufbereitung", "Autopflege", "Keramikversiegelung", "Smart Repair",
     "Whisky", "Whisky-Tasting", "Spirituosen", "Raritäten",
-    "Bauunternehmen", "Handwerksbetrieb", "Sanierung", "Meisterbetrieb"
+    "Bauunternehmen", "Handwerksbetrieb", "Sanierung", "Meisterbetrieb",
+    "Malermeisterin", "Malerarbeiten", "Fassadengestaltung", "Innenraumgestaltung",
+    "EMS-Training", "Personal Training", "Fitnessstudio",
+    "Yoga", "Yogastudio", "Pilates", "Massage", "Physiotherapie",
+    "Kunststofftechnik", "Behälterbau", "Apparatebau",
+    "Möbelaufbau", "Montageservice", "Küchenmontage",
+    "Stickerei", "Textilveredelung", "Berufsbekleidung",
+    "Hofladen", "Freilandeier", "Direktvermarktung",
+    "Webdesign", "SEO", "Marketing", "Online-Marketing",
+    "Solarmast", "Lichtmast", "Photovoltaik", "Tischlerei", "Elementbau"
   ];
+
+  // Exakte Wortgrenzen + Branche/Kontext priorisieren
   domainCatalog.forEach(term => {
-    if (new RegExp("\\b" + term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i").test(corpus)) {
+    const esc = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const rx = new RegExp("(?:^|[^a-zäöüß0-9])" + esc + "(?=$|[^a-zäöüß0-9])", "i");
+    if (rx.test(fullCorpus)) {
       addKw(term);
     }
   });
-  if (result.length < 4 && p.seo?.pageTitle) {
-    p.seo.pageTitle.split(/[|–—•,]/).forEach(part => {
-      const cleanPart = part.trim();
-      if (cleanPart && cleanPart.toLowerCase() !== String(t.companyName || "").toLowerCase()) addKw(cleanPart);
-    });
+
+  if (t.industry && String(t.industry).trim().length >= 3) {
+    addKw(String(t.industry).trim());
   }
+
   const coreSlice = result.slice(0, 3);
   if (primaryCity && coreSlice.length > 0) {
     coreSlice.slice(0, 2).forEach(kw => {
@@ -503,9 +630,11 @@ function buildTenantKeywords(tenant, profile, areasList) {
       }
     });
   }
+
+  // Saisonale Keywords NUR anhand der tatsächlichen Branche / Firmenbezeichnung (verhindert Fehlzuordnungen wie Gastronomie bei Medizinprodukten)
   const month = new Date().getUTCMonth() + 1;
   const isWinterHalf = (month >= 10 || month <= 3);
-  if (/heizung|wärmepumpe|sanitär|klima|haustechnik|gebäudetechnik/i.test(corpus)) {
+  if (/(?:heizung|wärmepumpe|sanitär|klimatechnik|haustechnik|gebäudetechnik|hvac)/i.test(industryContext)) {
     if (isWinterHalf) {
       addKw("Heizungswartung & Heizungsservice");
       addKw("Wärmepumpe Beratung & Einbau");
@@ -513,7 +642,7 @@ function buildTenantKeywords(tenant, profile, areasList) {
       addKw("Klimaanlagen & Raumkühlung");
       addKw("Moderne Badsanierung");
     }
-  } else if (/hotel|restaurant|gastronomie|tagung/i.test(corpus)) {
+  } else if (/(?:hotel|gasthaus|gasthof|restaurant|gastronomie|tagungshotel|hostel|lodging)/i.test(industryContext)) {
     if (isWinterHalf) {
       addKw("Tagungen & Winter-Veranstaltungen");
     } else {
@@ -523,75 +652,155 @@ function buildTenantKeywords(tenant, profile, areasList) {
   return result.slice(0, 12);
 }
 __name(buildTenantKeywords, "buildTenantKeywords");
-function normalizeTenantProfile(profile, tenant) {
+
+const VALID_SCHEMA_ORG_TYPES = new Set([
+  "LocalBusiness", "Organization", "ProfessionalService", "HomeAndConstructionBusiness",
+  "HVACBusiness", "AutoRepair", "Restaurant", "Hotel", "Hostel", "CafeOrCoffeeShop",
+  "Dentist", "MedicalBusiness", "FuneralHome", "HairSalon", "HealthAndBeautyBusiness",
+  "SportsActivityLocation", "Store", "LegalService", "AccountingService", "RealEstateAgent",
+  "Bakery", "BarOrPub", "FoodEstablishment", "SportsClub", "LodgingBusiness"
+]);
+
+function inferBusinessType(tenant, profile) {
+  const raw = String(profile?.businessType || "").trim();
+  if (raw && raw !== "LocalBusiness" && VALID_SCHEMA_ORG_TYPES.has(raw)) return raw;
+  const txt = ((tenant?.industry || "") + " " + (tenant?.companyName || "") + " " + raw).toLowerCase();
+  if (/bestatt/.test(txt)) return "FuneralHome";
+  if (/zahnarzt|dental|zahnmedizin/.test(txt)) return "Dentist";
+  if (/pflaster|medical|arzt|medizin|praxis|gesundheit/.test(txt)) return "MedicalBusiness";
+  if (/hotel|hostel|übernachtung|gasthof|pension/.test(txt)) return "Hotel";
+  if (/restaurant|gasthaus|bistro|café|cafe|kneipe/.test(txt)) return "Restaurant";
+  if (/heizung|wärmepumpe|sanitär|klima|haustechnik|gebäudetechnik/.test(txt)) return "HVACBusiness";
+  if (/auto|kfz|smart repair|lack|fahrzeug/.test(txt)) return "AutoRepair";
+  if (/friseur|haar/.test(txt)) return "HairSalon";
+  if (/massage|yoga|pilates|fitness|ems|physiotherap|therap/.test(txt)) return "HealthAndBeautyBusiness";
+  if (/fußball|sport|verein/.test(txt)) return "SportsActivityLocation";
+  if (/maler|bau|tischler|fliesen|montage|möbelaufbau|handwerk|elementbau|kunststoff|beleuchtung/.test(txt)) return "HomeAndConstructionBusiness";
+  if (/hofladen|whisky|shop|handel|store|stickerei|druckerei|sportwaren/.test(txt)) return "Store";
+  if (/gewerbeverein/.test(txt)) return "Organization";
+  if (/redner|beratung|marketing|webdesign|agentur|verwaltung|immobilien|seo/.test(txt)) return "ProfessionalService";
+  return "LocalBusiness";
+}
+__name(inferBusinessType, "inferBusinessType");
+
+function normalizeTenantProfile(profile, tenant, workerOrigin = "https://autumn-flower-76fa.friese-scholz.workers.dev", assetFlags = {}) {
   const p = profile || {};
-  const services = Array.isArray(p.services) ? p.services : [];
-  const faqs = Array.isArray(p.faqs) ? p.faqs : [];
-  const rawTerms = Array.isArray(p.companyTerms) ? p.companyTerms : [];
-  const terms = rawTerms.length > 0 ? rawTerms : buildTenantKeywords(tenant, p, tenant?.areaServed);
-  const seo = p.seo || {};
+  const services = (Array.isArray(p.services) ? p.services : []).map((s, i) => {
+    if (typeof s === "string") return { key: "service_" + i, title: s.trim(), aliases: [], followups: [] };
+    if (s && typeof s === "object") return s;
+    return null;
+  }).filter(s => s && s.title);
+  const faqs = (Array.isArray(p.faqs) ? p.faqs : []).map((f, i) => {
+    if (!f || typeof f !== "object") return null;
+    const ans = String(f.answer ?? f.a ?? "").trim();
+    const qStr = String((Array.isArray(f.patterns) && f.patterns[0]) || f.question || f.q || "").trim();
+    if (!ans || !qStr || /\[[^\]]+\]/.test(ans)) return null;
+    return {
+      id: String(f.id || "faq_" + i),
+      patterns: Array.isArray(f.patterns) && f.patterns.length ? f.patterns.map(String) : [qStr],
+      question: qStr,
+      answer: ans
+    };
+  }).filter(Boolean);
+  const cleanAreas = sanitizeAreaServed(tenant.areaServed, tenant.address?.city);
+  const terms = buildTenantKeywords(tenant, p, cleanAreas);
+  const seoMeta = buildDeterministicSeoMeta(tenant, p, cleanAreas);
+
   let k = String(p.knowledgeText || tenant.knowledgeText || "");
   if (k.length > 4e3) k = k.slice(0, 4e3);
-  let rawSchema = typeof seo.structuredData === "object" && seo.structuredData !== null ? seo.structuredData : {};
-  let schemaType = String(p.businessType || rawSchema["@type"] || "LocalBusiness").trim();
-  if (!schemaType || schemaType === "object" || schemaType === "undefined") schemaType = "LocalBusiness";
-  let mainWebUrl = tenant.websiteUrl || "";
-  if (mainWebUrl && !mainWebUrl.startsWith("http")) mainWebUrl = "https://" + mainWebUrl;
+
+  const schemaType = inferBusinessType(tenant, p);
+  const mainWebUrl = normalizeHttpUrl(tenant.websiteUrl || "");
+
   let businessNode = {
     "@type": schemaType,
-    "@id": (mainWebUrl || "https://scholz-friese-chatbot.de") + "#organization",
+    "@id": (mainWebUrl || workerOrigin).replace(/\/+$/, "") + "/#organization",
     "name": tenant.companyName || "",
     "url": mainWebUrl,
     "inLanguage": tenant.language === "en" ? "en-US" : "de-DE"
   };
-  businessNode["description"] = String(rawSchema.description || seo.metaDescription || tenant.knowledgeText || "Dienstleistungen & Beratung").slice(0, 300);
+  businessNode["description"] = String(seoMeta.metaDescription || tenant.knowledgeText || "Dienstleistungen & Beratung").slice(0, 300);
   if (tenant.phone) businessNode["telephone"] = tenant.phone;
-  businessNode["priceRange"] = rawSchema.priceRange || "\u20AC\u20AC";
-  if (tenant.logoUrl || tenant.avatarUrl) {
-    let img = tenant.logoUrl || tenant.avatarUrl;
-    if (img.startsWith("/")) img = "https://scholz-friese-chatbot.de" + img;
-    businessNode["image"] = img;
+  if (tenant.publicEmail) businessNode["email"] = tenant.publicEmail;
+  if (tenant.openingHours) businessNode["openingHours"] = String(tenant.openingHours).trim();
+  businessNode["priceRange"] = "€€";
+
+  // Nur echte, nachweislich existierende Logo/Avatar-URLs im Schema verlinken (niemals 404 /logo/... oder Default-Maskottchen)
+  let verifiedImg = "";
+  const rawLogo = String(tenant.logoUrl || "").trim();
+  if (assetFlags.hasLogo || (!rawLogo.startsWith("/") && /^https?:\/\//i.test(rawLogo) && !rawLogo.includes("scholz-friese-chatbot.de/logo/"))) {
+    verifiedImg = assetFlags.hasLogo ? (workerOrigin + "/logo/" + encodeURIComponent(tenant.id)) : rawLogo;
+  } else if (assetFlags.hasAvatar) {
+    verifiedImg = workerOrigin + "/avatar/" + encodeURIComponent(tenant.id);
   }
-  if (tenant.address || rawSchema.address) {
-    let addr = typeof rawSchema.address === "object" ? rawSchema.address : {};
-    let countryCode = tenant.address?.country || addr.addressCountry || "DE";
+  if (verifiedImg) {
+    businessNode["image"] = verifiedImg;
+    businessNode["logo"] = verifiedImg;
+  }
+
+  if (tenant.address && (tenant.address.street || tenant.address.city || tenant.address.postalCode)) {
+    let countryCode = tenant.address.country || "DE";
     if (typeof countryCode === "object" && countryCode.name) countryCode = countryCode.name;
     if (String(countryCode).toLowerCase().includes("deutschland") || String(countryCode).toLowerCase().includes("germany")) {
       countryCode = "DE";
     }
     businessNode["address"] = {
       "@type": "PostalAddress",
-      "streetAddress": tenant.address?.street || addr.streetAddress || "",
-      "postalCode": tenant.address?.postalCode || addr.postalCode || "",
-      "addressLocality": tenant.address?.city || addr.addressLocality || "",
+      "streetAddress": tenant.address.street || "",
+      "postalCode": tenant.address.postalCode || "",
+      "addressLocality": tenant.address.city || "",
       "addressCountry": countryCode || "DE"
     };
   }
+
   let sameAs = [];
+  const mapL = String(tenant.mapsUrl || tenant.googleMapsUrl || "").trim();
+  if (mapL && /^https?:\/\//i.test(mapL)) {
+    businessNode["hasMap"] = mapL;
+    sameAs.push(mapL);
+  }
   if (tenant.socialLinks && typeof tenant.socialLinks === "object") {
     Object.values(tenant.socialLinks).forEach((v) => {
-      if (v && typeof v === "string" && v.startsWith("http")) sameAs.push(v);
+      if (v && typeof v === "string" && /^https?:\/\//i.test(v) && !sameAs.includes(v)) sameAs.push(v);
     });
   }
   if (sameAs.length > 0) businessNode["sameAs"] = sameAs;
+
+  if (cleanAreas.length > 0) {
+    businessNode["areaServed"] = cleanAreas.map(name => ({
+      "@type": "AdministrativeArea",
+      "name": name
+    }));
+  }
+
   if (terms.length > 0) {
     businessNode["knowsAbout"] = terms.map(String);
     businessNode["keywords"] = terms.map(String).join(", ");
   }
-  let graphItems = [businessNode];
-  if (rawSchema && typeof rawSchema === "object") {
-    let extraNodes = Array.isArray(rawSchema["@graph"]) ? rawSchema["@graph"] : Array.isArray(rawSchema) ? rawSchema : [];
-    extraNodes.forEach(function(node) {
-      if (node && typeof node === "object" && node["@type"] !== "LocalBusiness" && node["@type"] !== "FAQPage" && node["@type"] !== schemaType) {
-        graphItems.push(node);
-      }
-    });
+
+  if (services.length > 0) {
+    const validServices = services.filter(s => s && s.title && !/^Service\s+\d+$/i.test(s.title)).slice(0, 8);
+    if (validServices.length > 0) {
+      businessNode["hasOfferCatalog"] = {
+        "@type": "OfferCatalog",
+        "name": "Leistungen & Angebote",
+        "itemListElement": validServices.map(s => ({
+          "@type": "Offer",
+          "itemOffered": {
+            "@type": "Service",
+            "name": String(s.title).trim()
+          }
+        }))
+      };
+    }
   }
+
+  let graphItems = [businessNode];
   if (faqs.length > 0) {
     let faqEntities = faqs.map(function(f, idx) {
-      let q = Array.isArray(f.patterns) && f.patterns.length > 0 && f.patterns[0] ? f.patterns[0] : f.id || "Frage " + (idx + 1);
+      let q = Array.isArray(f.patterns) && f.patterns.length > 0 && f.patterns[0] ? f.patterns[0] : (f.question || f.id || "Frage " + (idx + 1));
       let a = f.answer || "";
-      if (!q || !a) return null;
+      if (!q || !a || /\[[^\]]+\]/.test(a)) return null;
       return {
         "@type": "Question",
         "name": String(q).trim(),
@@ -608,13 +817,15 @@ function normalizeTenantProfile(profile, tenant) {
       });
     }
   }
-  graphItems = fixProductOffers(graphItems, mainWebUrl);
+
   let safeGraphSchema = {
     "@context": "https://schema.org",
     "@graph": graphItems
   };
-  let schemaString = JSON.stringify(safeGraphSchema);
+
   return {
+    _aiGeneratedOk: !!p._aiGeneratedOk,
+    businessType: schemaType,
     knowledgeText: k,
     services: services.map(function(s, i) {
       return {
@@ -634,16 +845,28 @@ function normalizeTenantProfile(profile, tenant) {
     companyTerms: terms.map(String),
     greetingMessage: String(p.greetingMessage || ""),
     seo: {
-      pageTitle: String(seo.pageTitle || tenant.companyName || "").slice(0, 70),
-      metaDescription: String(seo.metaDescription || "").slice(0, 160),
-      ogTitle: String(seo.ogTitle || seo.pageTitle || tenant.companyName || "").slice(0, 70),
-      ogDescription: String(seo.ogDescription || seo.metaDescription || "").slice(0, 160),
-      canonicalUrl: String(seo.canonicalUrl || tenant.websiteUrl || ""),
-      structuredData: schemaString
+      pageTitle: seoMeta.pageTitle,
+      metaDescription: seoMeta.metaDescription,
+      ogTitle: seoMeta.ogTitle,
+      ogDescription: seoMeta.ogDescription,
+      canonicalUrl: seoMeta.canonicalUrl,
+      structuredData: JSON.stringify(safeGraphSchema)
     }
   };
 }
 __name(normalizeTenantProfile, "normalizeTenantProfile");
+
+async function loadTenantAssetFlags(env, tenantId) {
+  const KV = env.TENANT_KV || getKV(env);
+  if (!KV || !tenantId) return { hasLogo: false, hasAvatar: false };
+  const [logoMeta, avatarMeta] = await Promise.all([
+    KV.get(LOGO_KV_PREFIX + tenantId).catch(() => null),
+    KV.get(AVATAR_KV_PREFIX + tenantId).catch(() => null)
+  ]);
+  return { hasLogo: !!logoMeta, hasAvatar: !!avatarMeta };
+}
+__name(loadTenantAssetFlags, "loadTenantAssetFlags");
+
 async function ensureTenantProfile(env, tenant) {
   const KV = env.TENANT_KV || getKV(env);
   const key = TENANT_PROFILE_PREFIX + tenant.id;
@@ -654,17 +877,20 @@ async function ensureTenantProfile(env, tenant) {
     } catch (_) {
     }
   }
+  const assetFlags = await loadTenantAssetFlags(env, tenant.id);
   const profile = await generateTenantProfileWithAI(env, tenant);
-  const safeProfile = normalizeTenantProfile(profile, tenant);
+  const safeProfile = normalizeTenantProfile(profile, tenant, "https://autumn-flower-76fa.friese-scholz.workers.dev", assetFlags);
   await KV.put(key, JSON.stringify(safeProfile));
   return safeProfile;
 }
 __name(ensureTenantProfile, "ensureTenantProfile");
-async function regenerateTenantProfile(env, tenant) {
+
+async function regenerateTenantProfile(env, tenant, workerOrigin = "https://autumn-flower-76fa.friese-scholz.workers.dev") {
   const KV = env.TENANT_KV || getKV(env);
   if (!KV) throw new Error("TENANT_KV missing");
+  const assetFlags = await loadTenantAssetFlags(env, tenant.id);
   const profile = await generateTenantProfileWithAI(env, tenant);
-  const safeProfile = normalizeTenantProfile(profile, tenant);
+  const safeProfile = normalizeTenantProfile(profile, tenant, workerOrigin, assetFlags);
   await KV.put(TENANT_PROFILE_PREFIX + tenant.id, JSON.stringify(safeProfile));
   return safeProfile;
 }
@@ -1824,10 +2050,27 @@ var worker_default = {
         return json({ ok: false, error: "missing_id" }, 400, void 0, request);
       }
       try {
+        const botRow = await env.DB.prepare(
+          "SELECT tenant_id FROM bots WHERE id = ? AND user_id = ?"
+        ).bind(botId, userId).first();
         await env.DB.prepare(`
       DELETE FROM bots 
       WHERE id = ? AND user_id = ?
     `).bind(botId, userId).run();
+        if (botRow && botRow.tenant_id) {
+          const stillUsed = await env.DB.prepare(
+            "SELECT COUNT(*) as c FROM bots WHERE tenant_id = ?"
+          ).bind(botRow.tenant_id).first();
+          if (!stillUsed || Number(stillUsed.c || 0) === 0) {
+            const KV = env.TENANT_KV || getKV(env);
+            if (KV) {
+              await Promise.all([
+                KV.delete("tenant:" + botRow.tenant_id).catch(() => {}),
+                KV.delete(TENANT_PROFILE_PREFIX + botRow.tenant_id).catch(() => {})
+              ]);
+            }
+          }
+        }
         return json({ ok: true }, 200, void 0, request);
       } catch (e) {
         console.error("delete_bot_error", e);
@@ -2336,6 +2579,15 @@ var worker_default = {
           }
           tenant.avatarUrl = "/avatar/" + tenantId + "?v=" + version;
           await KV.put("tenant:" + tenantId, JSON.stringify(tenant));
+          const rawProf = await KV.get(TENANT_PROFILE_PREFIX + tenantId);
+          if (rawProf) {
+            try {
+              const pObj = JSON.parse(rawProf);
+              const flags = await loadTenantAssetFlags(env, tenantId);
+              const updatedProf = normalizeTenantProfile(pObj, tenant, url.origin, flags);
+              await KV.put(TENANT_PROFILE_PREFIX + tenantId, JSON.stringify(updatedProf));
+            } catch (_) {}
+          }
         }
         return json({ ok: true, avatarUrl: "/avatar/" + tenantId + "?v=" + version }, 200, void 0, request);
       } catch (e) {
@@ -2374,6 +2626,15 @@ var worker_default = {
           }
           tenant.avatarUrl = "";
           await KV.put("tenant:" + tenantId, JSON.stringify(tenant));
+          const rawProf = await KV.get(TENANT_PROFILE_PREFIX + tenantId);
+          if (rawProf) {
+            try {
+              const pObj = JSON.parse(rawProf);
+              const flags = await loadTenantAssetFlags(env, tenantId);
+              const updatedProf = normalizeTenantProfile(pObj, tenant, url.origin, flags);
+              await KV.put(TENANT_PROFILE_PREFIX + tenantId, JSON.stringify(updatedProf));
+            } catch (_) {}
+          }
         }
         return json({ ok: true, avatarUrl: DEFAULT_AVATAR_URL }, 200, void 0, request);
       } catch (e) {
@@ -2417,6 +2678,15 @@ var worker_default = {
           }
           tenant.logoUrl = "/logo/" + tenantId;
           await KV.put("tenant:" + tenantId, JSON.stringify(tenant));
+          const rawProf = await KV.get(TENANT_PROFILE_PREFIX + tenantId);
+          if (rawProf) {
+            try {
+              const pObj = JSON.parse(rawProf);
+              const flags = await loadTenantAssetFlags(env, tenantId);
+              const updatedProf = normalizeTenantProfile(pObj, tenant, url.origin, flags);
+              await KV.put(TENANT_PROFILE_PREFIX + tenantId, JSON.stringify(updatedProf));
+            } catch (_) {}
+          }
         }
         return json({ ok: true, logoUrl: "/logo/" + tenantId }, 200, void 0, request);
       } catch (e) {
@@ -2452,6 +2722,15 @@ var worker_default = {
           }
           tenant.logoUrl = "";
           await KV.put("tenant:" + tenantId, JSON.stringify(tenant));
+          const rawProf = await KV.get(TENANT_PROFILE_PREFIX + tenantId);
+          if (rawProf) {
+            try {
+              const pObj = JSON.parse(rawProf);
+              const flags = await loadTenantAssetFlags(env, tenantId);
+              const updatedProf = normalizeTenantProfile(pObj, tenant, url.origin, flags);
+              await KV.put(TENANT_PROFILE_PREFIX + tenantId, JSON.stringify(updatedProf));
+            } catch (_) {}
+          }
         }
         return json({ ok: true }, 200, void 0, request);
       } catch (e) {
@@ -2898,8 +3177,9 @@ var worker_default = {
         const KV = env.TENANT_KV || getKV(env);
         if (!KV) throw new Error("TENANT_KV missing");
         const tenantIdFromBody = (body.tenantId || "").toString().trim();
+        const draftTenantId = (body.draftTenantId || "").toString().trim();
         const companyName = (body.companyName || "").toString().trim();
-        const websiteUrl = (body.websiteUrl || "").toString().trim();
+        const websiteUrl = normalizeHttpUrl(body.websiteUrl || "");
         const notifyEmail = (body.notifyEmail || "").toString().trim();
         const notifyName = (body.notifyName || companyName || "").toString().trim();
         const industry = (body.industry || "").toString().trim();
@@ -2923,17 +3203,17 @@ var worker_default = {
           city: (body.address && body.address.city || "").toString().trim(),
           country: (body.address && body.address.country || "").toString().trim()
         };
-        const mapsUrl = (body.mapsUrl || body.googleMapsUrl || "").toString().trim();
-        const areaServed = Array.isArray(body.areaServed) ? body.areaServed : (typeof body.areaServed === "string" ? body.areaServed.split(",").map(s => s.trim()).filter(Boolean) : []);
+        const mapsUrl = normalizeHttpUrl(body.mapsUrl || body.googleMapsUrl || "");
+        const areaServed = sanitizeAreaServed(body.areaServed, address.city);
         const geo = (body.geo && typeof body.geo === "object") ? body.geo : {};
         const socialLinks = {
-          facebook: (body.socialLinks && body.socialLinks.facebook || "").toString().trim(),
-          instagram: (body.socialLinks && body.socialLinks.instagram || "").toString().trim(),
-          tiktok: (body.socialLinks && body.socialLinks.tiktok || "").toString().trim(),
-          youtube: (body.socialLinks && body.socialLinks.youtube || "").toString().trim(),
-          linkedin: (body.socialLinks && body.socialLinks.linkedin || "").toString().trim(),
-          x: (body.socialLinks && body.socialLinks.x || "").toString().trim(),
-          other: (body.socialLinks && body.socialLinks.other || "").toString().trim()
+          facebook: normalizeHttpUrl(body.socialLinks && body.socialLinks.facebook || ""),
+          instagram: normalizeHttpUrl(body.socialLinks && body.socialLinks.instagram || ""),
+          tiktok: normalizeHttpUrl(body.socialLinks && body.socialLinks.tiktok || ""),
+          youtube: normalizeHttpUrl(body.socialLinks && body.socialLinks.youtube || ""),
+          linkedin: normalizeHttpUrl(body.socialLinks && body.socialLinks.linkedin || ""),
+          x: normalizeHttpUrl(body.socialLinks && body.socialLinks.x || ""),
+          other: normalizeHttpUrl(body.socialLinks && body.socialLinks.other || "")
         };
         if (!companyName || !notifyEmail) {
           return json({ ok: false, error: "companyName_and_notifyEmail_required" }, 400, null, request);
@@ -2954,9 +3234,45 @@ var worker_default = {
           const baseId = slugify(companyName || "bot");
           tenantId = baseId + "-" + cryptoRandomId(4);
         }
-        const avatarMeta = await KV.get(AVATAR_KV_PREFIX + tenantId);
-        const effectiveAvatarUrl = avatarMeta ? "/avatar/" + tenantId : "";
-        const effectiveLogoUrl = "/logo/" + tenantId;
+
+        // Migriere vorab hochgeladene Entwurfs-Assets (bot-xxxx) sauber auf die finale tenantId
+        if (draftTenantId && draftTenantId !== tenantId && draftTenantId.startsWith("bot-")) {
+          try {
+            const [draftAv, draftLogo] = await Promise.all([
+              KV.get(AVATAR_KV_PREFIX + draftTenantId),
+              KV.get(LOGO_KV_PREFIX + draftTenantId)
+            ]);
+            if (draftAv) {
+              await KV.put(AVATAR_KV_PREFIX + tenantId, draftAv);
+              await KV.delete(AVATAR_KV_PREFIX + draftTenantId);
+            }
+            if (draftLogo) {
+              await KV.put(LOGO_KV_PREFIX + tenantId, draftLogo);
+              await KV.delete(LOGO_KV_PREFIX + draftTenantId);
+            }
+          } catch (migErr) {
+            console.error("draft_asset_migration_err", migErr);
+          }
+        }
+
+        const [avatarMeta, logoMeta] = await Promise.all([
+          KV.get(AVATAR_KV_PREFIX + tenantId),
+          KV.get(LOGO_KV_PREFIX + tenantId)
+        ]);
+        let effectiveAvatarUrl = "";
+        if (avatarMeta) {
+          try {
+            const am = JSON.parse(avatarMeta);
+            effectiveAvatarUrl = "/avatar/" + tenantId + (am?.v ? "?v=" + am.v : "");
+          } catch {
+            effectiveAvatarUrl = "/avatar/" + tenantId;
+          }
+        }
+        const rawExternalLogo = normalizeHttpUrl(body.logoUrl || "");
+        const effectiveLogoUrl = logoMeta
+          ? ("/logo/" + tenantId)
+          : (rawExternalLogo && !rawExternalLogo.includes("/logo/") && !rawExternalLogo.includes("/default-avatar") ? rawExternalLogo : "");
+
         const tenant = {
           id: tenantId,
           ownerUserId: userId,
@@ -2983,24 +3299,32 @@ var worker_default = {
           cookieBannerEnabled,
           googleAnalyticsId,
           metaPixelId,
-          // === NEU: Mit abspeichern ===
           botModules,
           productLinks,
           roomCategories
         };
         await KV.put("tenant:" + tenantId, JSON.stringify(tenant));
-        ctx.waitUntil(regenerateTenantProfile(env, tenant));
         const origin = url.origin;
+        const generatedProfile = await regenerateTenantProfile(env, tenant, origin);
         const iframeCode = `<script src="${origin}/embed.js" data-tenant-id="${tenantId}" defer><\/script>`;
         return json({
           ok: true,
           mode: existingTenant ? "updated" : "created",
           tenantId,
           iframeCode,
-          // ✅ Dashboard erwartet das
           embedCode: iframeCode,
-          // ✅ optional: alias (falls du es woanders nutzt)
-          trackingEnabled
+          trackingEnabled,
+          logoUrl: effectiveLogoUrl ? (effectiveLogoUrl.startsWith("http") ? effectiveLogoUrl : origin + effectiveLogoUrl) : "",
+          avatarUrl: effectiveAvatarUrl ? (effectiveAvatarUrl.startsWith("http") ? effectiveAvatarUrl : origin + effectiveAvatarUrl) : "",
+          seoPreview: {
+            aiGenerated: !!generatedProfile._aiGeneratedOk,
+            businessType: generatedProfile.businessType || "LocalBusiness",
+            pageTitle: generatedProfile.seo?.pageTitle || "",
+            metaDescription: generatedProfile.seo?.metaDescription || "",
+            canonicalUrl: generatedProfile.seo?.canonicalUrl || "",
+            keywords: generatedProfile.companyTerms || [],
+            faqsCount: (generatedProfile.faqs || []).length
+          }
         }, 200, null, request);
       } catch (e) {
         console.error("register_failed", e);
@@ -3009,6 +3333,46 @@ var worker_default = {
           return json({ ok: false, error: "forbidden" }, 403, null, request);
         }
         return json({ ok: false, error: "register_failed", details: msg }, 500, null, request);
+      }
+    }
+    if (url.pathname === "/regenerate-profile" && request.method === "POST") {
+      try {
+        let user;
+        try {
+          user = await requireUser(request, env);
+        } catch {
+          return json({ ok: false, error: "unauthorized" }, 401, null, request);
+        }
+        const body = await request.json().catch(() => ({}));
+        const tenantId = (body.tenantId || url.searchParams.get("tenantId") || "").toString().trim();
+        if (!tenantId) return json({ ok: false, error: "missing_tenantId" }, 400, null, request);
+
+        let isAdmin = false;
+        if (env.AUTH_DB && user.sub) {
+          try {
+            const uRow = await env.AUTH_DB.prepare("SELECT plan_type, email FROM users WHERE id=?").bind(user.sub).first();
+            if (uRow && (uRow.plan_type === "admin" || uRow.email === "friese.scholz@gmail.com")) isAdmin = true;
+          } catch {}
+        }
+        const tenant = isAdmin ? await loadTenant(env, tenantId) : await assertTenantOwner(env, tenantId, user.sub);
+        const safeProfile = await regenerateTenantProfile(env, tenant, url.origin);
+        return json({
+          ok: true,
+          tenantId,
+          seoPreview: {
+            aiGenerated: !!safeProfile._aiGeneratedOk,
+            businessType: safeProfile.businessType || "LocalBusiness",
+            pageTitle: safeProfile.seo?.pageTitle || "",
+            metaDescription: safeProfile.seo?.metaDescription || "",
+            canonicalUrl: safeProfile.seo?.canonicalUrl || "",
+            keywords: safeProfile.companyTerms || [],
+            faqsCount: (safeProfile.faqs || []).length
+          }
+        }, 200, null, request);
+      } catch (e) {
+        console.error("regenerate_profile_failed", e);
+        const msg = String(e && (e.message || e));
+        return json({ ok: false, error: msg }, /forbidden/.test(msg) ? 403 : 500, null, request);
       }
     }
     if (url.pathname === "/chat" && request.method === "POST") {
@@ -3136,6 +3500,7 @@ var worker_default = {
         }
         const effectiveChatEnabled = isPremium ? tenant.chatEnabled !== false : false;
         const origin = url.origin;
+        const assetFlags = await loadTenantAssetFlags(env, tenantId);
         let avatarPath = tenant.avatarUrl || "";
         if (!avatarPath) avatarPath = "/avatar/" + tenantId;
         try {
@@ -3148,205 +3513,26 @@ var worker_default = {
         } catch (e) {
         }
         const avatarAbs = avatarPath.startsWith("http") ? avatarPath : origin + avatarPath;
-        let areas = [];
-        if (Array.isArray(tenant.areaServed) && tenant.areaServed.length > 0) {
-          areas = tenant.areaServed.map(s => String(s || "").trim()).filter(Boolean);
-        } else if (typeof tenant.areaServed === "string" && tenant.areaServed.trim()) {
-          areas = tenant.areaServed.split(",").map(s => s.trim()).filter(Boolean);
-        } else if (tenant.address?.city && String(tenant.address.city).trim()) {
-          areas = [String(tenant.address.city).trim()];
+
+        // Re-normalisiere synchron (0ms Latenz, verhindert Altlasten wie 404-Logos, Fake-Landkreise, falsche Branchen-Keywords)
+        const normalizedProfile = normalizeTenantProfile(profile, tenant, origin, assetFlags);
+        const areas = sanitizeAreaServed(tenant.areaServed, tenant.address?.city);
+        const keywordsList = normalizedProfile.companyTerms || [];
+
+        let seoImageUrl = "";
+        const rawLogo = String(tenant.logoUrl || "").trim();
+        if (assetFlags.hasLogo) {
+          seoImageUrl = origin + "/logo/" + encodeURIComponent(tenantId);
+        } else if (rawLogo && /^https?:\/\//i.test(rawLogo) && !rawLogo.includes("scholz-friese-chatbot.de/logo/") && !rawLogo.includes("/default-avatar")) {
+          seoImageUrl = rawLogo;
+        } else if (assetFlags.hasAvatar) {
+          seoImageUrl = avatarAbs;
         }
 
-        let faqEntities = [];
-        const rawFaqs = (Array.isArray(profile.faqs) && profile.faqs.length > 0) ? profile.faqs : (Array.isArray(tenant.faqs) ? tenant.faqs : []);
-        if (rawFaqs.length > 0) {
-          faqEntities = rawFaqs.map(function(f, idx) {
-            let q = String(f.question || (Array.isArray(f.patterns) && f.patterns.length > 0 ? f.patterns[0] : "") || "").trim();
-            let a = String(f.answer || "").trim();
-            if (!q || !a) return null;
-            if (!q.endsWith("?") && q.split(/\s+/).length <= 3) {
-              q = "Was bietet " + (tenant.companyName || "das Unternehmen") + " zum Thema " + q.charAt(0).toUpperCase() + q.slice(1) + "?";
-            }
-            return {
-              "@type": "Question",
-              "name": q,
-              "acceptedAnswer": {
-                "@type": "Answer",
-                "text": a
-              }
-            };
-          }).filter(Boolean);
-        }
-
-        if (faqEntities.length === 0 && tenant.companyName) {
-          const cName = String(tenant.companyName).trim();
-          const city = String(tenant.address?.city || (areas.length > 0 ? areas[0] : "")).trim();
-          const rawKt = String(tenant.knowledgeText || profile.knowledgeText || profile.seo?.metaDescription || "").trim();
-          if (rawKt.length > 25) {
-            const firstPara = rawKt.split(/\n\s*\n/)[0].replace(/\s+/g, " ").trim().slice(0, 500);
-            faqEntities.push({
-              "@type": "Question",
-              "name": "Welche Leistungen bietet " + cName + (city ? " in " + city : "") + " an?",
-              "acceptedAnswer": {
-                "@type": "Answer",
-                "text": firstPara
-              }
-            });
-          }
-          if (areas.length > 0) {
-            faqEntities.push({
-              "@type": "Question",
-              "name": "In welchen Orten und Regionen ist " + cName + " tätig?",
-              "acceptedAnswer": {
-                "@type": "Answer",
-                "text": cName + " betreut Kunden in " + areas.join(", ") + " sowie im umliegenden Einzugsgebiet."
-              }
-            });
-          }
-          if (tenant.openingHours && String(tenant.openingHours).trim()) {
-            faqEntities.push({
-              "@type": "Question",
-              "name": "Wie sind die Öffnungszeiten von " + cName + "?",
-              "acceptedAnswer": {
-                "@type": "Answer",
-                "text": String(tenant.openingHours).trim()
-              }
-            });
-          }
-          const contactParts = [];
-          if (tenant.phone) contactParts.push("telefonisch unter " + String(tenant.phone).trim());
-          if (tenant.publicEmail) contactParts.push("per E-Mail unter " + String(tenant.publicEmail).trim());
-          if (tenant.address?.street && city) contactParts.push("vor Ort in " + String(tenant.address.street).trim() + ", " + (tenant.address?.postalCode ? String(tenant.address.postalCode).trim() + " " : "") + city);
-          if (contactParts.length > 0) {
-            faqEntities.push({
-              "@type": "Question",
-              "name": "Wie kann ich " + cName + " kontaktieren?",
-              "acceptedAnswer": {
-                "@type": "Answer",
-                "text": "Sie erreichen " + cName + " " + contactParts.join(", ") + "."
-              }
-            });
-          }
-        }
-
-        const keywordsList = buildTenantKeywords(tenant, profile, areas);
-
-        let dynamicStructuredData = profile.seo?.structuredData || "";
-        try {
-          if (dynamicStructuredData) {
-            let parsed = JSON.parse(dynamicStructuredData);
-            let graph = parsed["@graph"] || (Array.isArray(parsed) ? parsed : [parsed]);
-            let bNode = graph.find(n => n && typeof n === "object" && (n["@type"] === "LocalBusiness" || (typeof n["@type"] === "string" && n["@type"].endsWith("Business")) || (n["@id"] && n["@id"].includes("#organization"))));
-            if (!bNode && graph.length > 0 && typeof graph[0] === "object" && graph[0]["@type"] !== "FAQPage") bNode = graph[0];
-            let changed = false;
-            if (bNode) {
-              let mapL = (tenant.mapsUrl || tenant.googleMapsUrl || "").toString().trim();
-              if (mapL && !bNode.hasMap) {
-                bNode.hasMap = mapL;
-                bNode.sameAs = bNode.sameAs || [];
-                if (!bNode.sameAs.includes(mapL)) bNode.sameAs.push(mapL);
-                changed = true;
-              }
-              let lat = tenant.geo?.latitude || tenant.latitude;
-              let lng = tenant.geo?.longitude || tenant.longitude;
-              if (lat && lng && !bNode.geo && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-                bNode.geo = {
-                  "@type": "GeoCoordinates",
-                  "latitude": Number(lat),
-                  "longitude": Number(lng)
-                };
-                changed = true;
-              }
-              if (!bNode.areaServed && areas.length > 0) {
-                bNode.areaServed = areas.map(name => ({
-                  "@type": "AdministrativeArea",
-                  "name": String(name).trim()
-                }));
-                changed = true;
-              }
-              if (keywordsList.length > 0) {
-                bNode.knowsAbout = keywordsList;
-                bNode.keywords = keywordsList.join(", ");
-                changed = true;
-              }
-            }
-            let faqNode = graph.find(n => n && typeof n === "object" && n["@type"] === "FAQPage");
-            if (!faqNode && faqEntities.length > 0) {
-              graph.push({
-                "@type": "FAQPage",
-                "mainEntity": faqEntities
-              });
-              parsed = {
-                "@context": "https://schema.org",
-                "@graph": graph
-              };
-              changed = true;
-            } else if (faqNode && Array.isArray(faqNode.mainEntity) && faqEntities.length > 0) {
-              faqNode.mainEntity = faqEntities;
-              changed = true;
-            }
-            if (changed) {
-              dynamicStructuredData = JSON.stringify(parsed);
-            }
-          }
-        } catch(e) {}
-
-        if (!dynamicStructuredData && tenant.companyName) {
-          try {
-            let mapL = (tenant.mapsUrl || tenant.googleMapsUrl || "").toString().trim();
-            let lat = tenant.geo?.latitude || tenant.latitude;
-            let lng = tenant.geo?.longitude || tenant.longitude;
-            let siteUrl = tenant.websiteUrl ? tenant.websiteUrl.replace(/\/+$/, "") : "";
-
-            let lb = {
-              "@type": "LocalBusiness",
-              "@id": (siteUrl || origin) + "/#organization",
-              "name": tenant.companyName,
-              "url": siteUrl || "",
-              "inLanguage": "de-DE",
-              "telephone": tenant.phone || "",
-              "image": avatarAbs,
-              "address": {
-                "@type": "PostalAddress",
-                "streetAddress": tenant.address?.street || "",
-                "postalCode": tenant.address?.postalCode || "",
-                "addressLocality": tenant.address?.city || "",
-                "addressCountry": tenant.address?.country || "DE"
-              }
-            };
-            if (mapL) {
-              lb.hasMap = mapL;
-              lb.sameAs = [mapL];
-            }
-            if (lat && lng && !isNaN(Number(lat)) && !isNaN(Number(lng))) {
-              lb.geo = {
-                "@type": "GeoCoordinates",
-                "latitude": Number(lat),
-                "longitude": Number(lng)
-              };
-            }
-            if (areas.length > 0) {
-              lb.areaServed = areas.map(name => ({
-                "@type": "AdministrativeArea",
-                "name": String(name).trim()
-              }));
-            }
-            if (keywordsList.length > 0) {
-              lb.knowsAbout = keywordsList;
-              lb.keywords = keywordsList.join(", ");
-            }
-            let graphArr = [lb];
-            if (faqEntities.length > 0) {
-              graphArr.push({
-                "@type": "FAQPage",
-                "mainEntity": faqEntities
-              });
-            }
-            dynamicStructuredData = JSON.stringify({
-              "@context": "https://schema.org",
-              "@graph": graphArr
-            });
-          } catch(e) {}
+        let cleanCanonical = normalizeHttpUrl(normalizedProfile.seo?.canonicalUrl || tenant.websiteUrl || "");
+        if (cleanCanonical && (cleanCanonical.includes("builder-preview.com") || cleanCanonical.includes("trycloudflare.com"))) {
+          cleanCanonical = normalizeHttpUrl(tenant.websiteUrl || "");
+          if (cleanCanonical.includes("builder-preview.com") || cleanCanonical.includes("trycloudflare.com")) cleanCanonical = "";
         }
 
         return json({
@@ -3355,21 +3541,26 @@ var worker_default = {
           botName: tenant.botName || "Chatbot",
           companyName: tenant.companyName || "",
           avatarUrl: avatarAbs,
-          chatEnabled: tenant.chatEnabled !== false,
+          seoImageUrl,
+          chatEnabled: effectiveChatEnabled,
           trackingEnabled: !!tenant.trackingEnabled,
           cookieBannerEnabled: !!tenant.cookieBannerEnabled,
           googleAnalyticsId: tenant.googleAnalyticsId || "",
           metaPixelId: tenant.metaPixelId || "",
-          pageTitle: profile.seo?.pageTitle || "",
-          metaDescription: profile.seo?.metaDescription || "",
-          ogTitle: profile.seo?.ogTitle || profile.seo?.pageTitle || "",
-          ogDescription: profile.seo?.ogDescription || profile.seo?.metaDescription || "",
-          canonicalUrl: profile.seo?.canonicalUrl || tenant.websiteUrl || "",
-          structuredData: dynamicStructuredData,
-          mapsUrl: tenant.mapsUrl || tenant.googleMapsUrl || "",
+          pageTitle: normalizedProfile.seo?.pageTitle || "",
+          metaDescription: normalizedProfile.seo?.metaDescription || "",
+          ogTitle: normalizedProfile.seo?.ogTitle || normalizedProfile.seo?.pageTitle || "",
+          ogDescription: normalizedProfile.seo?.ogDescription || normalizedProfile.seo?.metaDescription || "",
+          canonicalUrl: cleanCanonical,
+          structuredData: normalizedProfile.seo?.structuredData || "",
+          mapsUrl: normalizeHttpUrl(tenant.mapsUrl || tenant.googleMapsUrl || ""),
+          phone: tenant.phone || "",
+          publicEmail: tenant.publicEmail || "",
+          openingHours: tenant.openingHours || "",
           areaServed: areas,
           keywords: keywordsList,
           geo: tenant.geo || {},
+          geoRegion: detectGeoRegion(tenant.address),
           addressLocality: tenant.address?.city || (areas.length > 0 ? areas[0] : "")
         }, 200, null, request);
       } catch (e) {
@@ -3475,7 +3666,7 @@ var worker_default = {
 
         // Google Analytics Config initialisieren
         var s2 = el("script");
-        var cleanGaId = String(gaId).trim().replace(/[^a-zA-Z0-9\-_]/g, '');
+        var cleanGaId = String(gaId).trim().replace(/[^a-zA-Z0-9_-]/g, '');
         s2.textContent = "window.dataLayer = window.dataLayer || []; function gtag(){dataLayer.push(arguments);} gtag('js', new Date()); gtag('config', '" + cleanGaId + "', { 'anonymize_ip': true });";
         document.head.appendChild(s2);
       }
@@ -3535,11 +3726,10 @@ if (cfg.cookieBannerEnabled) {
         });
     }
 } else {
-    // Wenn kein Cookie-Banner aktiv ist, Skripte sofort laden
+    // Ohne aktiven Cookie-Banner nur datensparsames GA (im Consent-Mode denied) laden, Meta Pixel nicht ohne Opt-in
     if (cfg.googleAnalyticsId) injectGoogleAnalytics(cfg.googleAnalyticsId);
-    if (cfg.metaPixelId) injectMetaPixel(cfg.metaPixelId);
 }
-      function repairLdJsonScript(scriptEl, defaultUrl) {
+      function repairLdJsonScript(scriptEl) {
         if (!scriptEl || scriptEl.type !== "application/ld+json" || !scriptEl.textContent) return;
         try {
           var data = JSON.parse(scriptEl.textContent);
@@ -3554,30 +3744,11 @@ if (cfg.cookieBannerEnabled) {
             }
             var t = node["@type"] || node.type || "";
             if (t === "Product" || (Array.isArray(t) && t.indexOf("Product") !== -1)) {
-              // 1. Auto-repair missing or empty image property
+              // Fehlende Produktbilder nur durch echtes Firmenlogo ersetzen (niemals Maskottchen / 0€ Preis fälschen)
               if (!node.image || (Array.isArray(node.image) && (node.image.length === 0 || !node.image[0])) || node.image === "") {
-                var defaultImg = (cfg && (cfg.avatarUrl || cfg.logoUrl)) ? (cfg.avatarUrl || cfg.logoUrl) : "";
+                var defaultImg = (cfg && cfg.seoImageUrl) ? cfg.seoImageUrl : "";
                 if (defaultImg) {
                   node.image = [defaultImg];
-                  modified = true;
-                }
-              }
-
-              // 2. Auto-repair missing or incomplete offers property
-              if (!node.offers || typeof node.offers !== "object") {
-                node.offers = {
-                  "@type": "Offer",
-                  "price": "0",
-                  "priceCurrency": "EUR",
-                  "availability": "https://schema.org/InStock",
-                  "itemCondition": "https://schema.org/NewCondition"
-                };
-                if (node.url) node.offers.url = node.url;
-                else if (defaultUrl) node.offers.url = defaultUrl;
-                modified = true;
-              } else {
-                if (node.offers && typeof node.offers === "object" && !node.offers.price && !node.offers.priceSpecification && !node.offers.highPrice) {
-                  node.offers.price = "0";
                   modified = true;
                 }
               }
@@ -3601,7 +3772,7 @@ if (cfg.cookieBannerEnabled) {
         if (typeof document === "undefined") return;
         var scripts = document.querySelectorAll('script[type="application/ld+json"]');
         for (var i = 0; i < scripts.length; i++) {
-          repairLdJsonScript(scripts[i], location.href);
+          repairLdJsonScript(scripts[i]);
         }
       }
 
@@ -3617,10 +3788,10 @@ if (cfg.cookieBannerEnabled) {
                 var node = added[n];
                 if (node.nodeType === 1) {
                   if (node.tagName === "SCRIPT" && node.type === "application/ld+json") {
-                    repairLdJsonScript(node, location.href);
+                    repairLdJsonScript(node);
                   } else if (node.querySelectorAll) {
                     var sub = node.querySelectorAll('script[type="application/ld+json"]');
-                    for (var s = 0; s < sub.length; s++) repairLdJsonScript(sub[s], location.href);
+                    for (var s = 0; s < sub.length; s++) repairLdJsonScript(sub[s]);
                   }
                 }
               }
@@ -3631,61 +3802,84 @@ if (cfg.cookieBannerEnabled) {
         } catch(e){}
       }
 
-      // 3. SEO Injektion (Title, Description, Canonical, OG Tags & Structured Data)
+      // 3. SEO Injektion (Startseite vs. Unterseiten sauber getrennt, keine doppelten Business-Schemas)
       if (typeof document !== "undefined" && document.head) {
         try {
-          // a) Structured Data (Schema.org JSON-LD: LocalBusiness mit areaServed & FAQPage)
-          if (cfg.structuredData && !document.getElementById("sf-structured-data")) {
+          var pPath = (location.pathname || "/").toLowerCase();
+          var isHome = (pPath === "/" || pPath === "/index.html" || pPath === "");
+
+          // a) Bestehendes Schema.org prüfen & bei Bedarf anreichern statt zu duplizieren
+          var existingBizOnPage = false;
+          var existingFaqOnPage = false;
+          var existingScripts = document.querySelectorAll('script[type="application/ld+json"]');
+          for (var es = 0; es < existingScripts.length; es++) {
+            var sc = existingScripts[es];
+            if (sc.id === "sf-structured-data") { existingBizOnPage = true; continue; }
+            try {
+              var scJson = JSON.parse(sc.textContent || "");
+              var scNodes = scJson && Array.isArray(scJson["@graph"]) ? scJson["@graph"] : (Array.isArray(scJson) ? scJson : [scJson]);
+              var scModified = false;
+              for (var sn = 0; sn < scNodes.length; sn++) {
+                var sNode = scNodes[sn];
+                if (!sNode || typeof sNode !== "object") continue;
+                var sType = sNode["@type"];
+                var sTypes = Array.isArray(sType) ? sType : (sType ? [sType] : []);
+                if (sTypes.indexOf("FAQPage") !== -1) {
+                  existingFaqOnPage = true;
+                }
+                var isBizNode = sTypes.some(function(tp) {
+                  if (typeof tp !== "string") return false;
+                  return tp === "LocalBusiness" || tp === "Organization" || tp === "FuneralHome" || tp === "Hotel" || tp === "Dentist" || tp === "Restaurant" || tp === "AutoRepair" || tp === "HairSalon" || tp === "Store" || tp === "ProfessionalService" || tp.indexOf("Business") !== -1;
+                });
+                if (!isBizNode && sNode["@id"] && String(sNode["@id"]).indexOf("#organization") !== -1) {
+                  isBizNode = true;
+                }
+                if (isBizNode) {
+                  existingBizOnPage = true;
+                  if (!sNode.areaServed && Array.isArray(cfg.areaServed) && cfg.areaServed.length > 0) {
+                    sNode.areaServed = cfg.areaServed.map(function(c) { return { "@type": "AdministrativeArea", "name": c }; });
+                    scModified = true;
+                  }
+                  if (!sNode.knowsAbout && Array.isArray(cfg.keywords) && cfg.keywords.length > 0) {
+                    sNode.knowsAbout = cfg.keywords;
+                    sNode.keywords = cfg.keywords.join(", ");
+                    scModified = true;
+                  }
+                  if (!sNode.hasMap && cfg.mapsUrl) {
+                    sNode.hasMap = cfg.mapsUrl;
+                    scModified = true;
+                  }
+                  if (!sNode.geo && cfg.geo && cfg.geo.latitude && cfg.geo.longitude) {
+                    sNode.geo = { "@type": "GeoCoordinates", "latitude": Number(cfg.geo.latitude), "longitude": Number(cfg.geo.longitude) };
+                    scModified = true;
+                  }
+                  if (!sNode.telephone && cfg.phone) {
+                    sNode.telephone = cfg.phone;
+                    scModified = true;
+                  }
+                  if (!sNode.email && cfg.publicEmail) {
+                    sNode.email = cfg.publicEmail;
+                    scModified = true;
+                  }
+                }
+              }
+              if (scModified) {
+                sc.textContent = JSON.stringify(scJson);
+              }
+            } catch(eSc){}
+          }
+
+          // Nur dann ein eigenes Business-JSON-LD einfügen, wenn die Seite noch keines besitzt
+          if (!existingBizOnPage && cfg.structuredData && !document.getElementById("sf-structured-data")) {
             var rawLd = cfg.structuredData;
             try {
-              var existingFaqOnPage = false;
-              var existingScripts = document.querySelectorAll('script[type="application/ld+json"]');
-              for (var es = 0; es < existingScripts.length; es++) {
-                var sc = existingScripts[es];
-                if (sc.id === "sf-structured-data") continue;
-                try {
-                  var scJson = JSON.parse(sc.textContent || "");
-                  var scNodes = scJson && Array.isArray(scJson["@graph"]) ? scJson["@graph"] : (Array.isArray(scJson) ? scJson : [scJson]);
-                  var scModified = false;
-                  for (var sn = 0; sn < scNodes.length; sn++) {
-                    var sNode = scNodes[sn];
-                    if (!sNode || typeof sNode !== "object") continue;
-                    var sType = sNode["@type"];
-                    var sTypes = Array.isArray(sType) ? sType : (sType ? [sType] : []);
-                    if (sTypes.indexOf("FAQPage") !== -1) {
-                      existingFaqOnPage = true;
-                    }
-                    var isBizNode = sTypes.some(function(tp) { return tp === "LocalBusiness" || tp === "FuneralHome" || tp === "Hotel" || tp === "Dentist" || (typeof tp === "string" && tp.indexOf("Business") !== -1); });
-                    if (isBizNode) {
-                      if (!sNode.areaServed && Array.isArray(cfg.areaServed) && cfg.areaServed.length > 0) {
-                        sNode.areaServed = cfg.areaServed.map(function(c) { return { "@type": "City", "name": c }; });
-                        scModified = true;
-                      }
-                      if (!sNode.knowsAbout && Array.isArray(cfg.keywords) && cfg.keywords.length > 0) {
-                        sNode.knowsAbout = cfg.keywords;
-                        sNode.keywords = cfg.keywords.join(", ");
-                        scModified = true;
-                      }
-                    }
-                  }
-                  if (scModified) {
-                    sc.textContent = JSON.stringify(scJson);
-                  }
-                } catch(eSc){}
-              }
-
               var parsedLd = JSON.parse(rawLd);
-              if (parsedLd) {
-                if (existingFaqOnPage && Array.isArray(parsedLd["@graph"])) {
-                  parsedLd["@graph"] = parsedLd["@graph"].filter(function(item) {
-                    return item && item["@type"] !== "FAQPage";
-                  });
-                }
-                rawLd = JSON.stringify(parsedLd);
-                var tempScript = { textContent: rawLd, type: "application/ld+json" };
-                repairLdJsonScript(tempScript, location.href);
-                if (tempScript.textContent) rawLd = tempScript.textContent;
+              if (parsedLd && existingFaqOnPage && Array.isArray(parsedLd["@graph"])) {
+                parsedLd["@graph"] = parsedLd["@graph"].filter(function(item) {
+                  return item && item["@type"] !== "FAQPage";
+                });
               }
+              rawLd = JSON.stringify(parsedLd);
             } catch(err){}
 
             var ld = el("script");
@@ -3695,48 +3889,79 @@ if (cfg.cookieBannerEnabled) {
             document.head.appendChild(ld);
           }
 
-          // b) Title (nur wenn auf der Elternseite komplett leer)
-          if (cfg.pageTitle && (!document.title || document.title.trim() === "")) {
-            document.title = cfg.pageTitle;
+          // b) Title (auf Startseite mit SEO-Title füllen falls leer; auf Unterseiten nur wenn komplett leer)
+          if ((!document.title || document.title.trim() === "") && (cfg.pageTitle || cfg.companyName)) {
+            document.title = isHome ? (cfg.pageTitle || cfg.companyName) : cfg.companyName;
           }
 
-          // c) Meta Description (nur wenn auf der Elternseite noch KEINE vorhanden ist)
-          if (cfg.metaDescription && !document.querySelector('meta[name="description"]')) {
+          // c) Meta Description (Startseiten-Description niemals fälschlich auf Unterseiten stempeln)
+          if (isHome && cfg.metaDescription && !document.querySelector('meta[name="description"]')) {
             var mDesc = el("meta");
             mDesc.name = "description";
             mDesc.content = cfg.metaDescription;
             document.head.appendChild(mDesc);
           }
 
-          // d) Canonical Link (nur wenn auf der Elternseite noch KEIN canonical existiert)
-          if (cfg.canonicalUrl && !document.querySelector('link[rel="canonical"]')) {
-            var cLink = el("link");
-            cLink.rel = "canonical";
-            cLink.href = cfg.canonicalUrl;
-            document.head.appendChild(cLink);
+          // d) Canonical Link (Unterseiten bekommen ihren eigenen Self-Canonical statt Startseiten-Canonical!)
+          if (!document.querySelector('link[rel="canonical"]')) {
+            var resolvedCanonical = "";
+            if (isHome) {
+              if (cfg.canonicalUrl && (cfg.canonicalUrl.indexOf("https://") === 0 || cfg.canonicalUrl.indexOf("http://") === 0)) {
+                try {
+                  var curHost = location.hostname.toLowerCase().indexOf("www.") === 0 ? location.hostname.toLowerCase().slice(4) : location.hostname.toLowerCase();
+                  var rawCfgHost = new URL(cfg.canonicalUrl).hostname.toLowerCase();
+                  var cfgHost = rawCfgHost.indexOf("www.") === 0 ? rawCfgHost.slice(4) : rawCfgHost;
+                  resolvedCanonical = (curHost === cfgHost) ? cfg.canonicalUrl : (location.origin + "/");
+                } catch(eCan) {
+                  resolvedCanonical = location.origin + "/";
+                }
+              } else {
+                resolvedCanonical = location.origin + "/";
+              }
+            } else {
+              resolvedCanonical = location.origin + location.pathname;
+            }
+            if (resolvedCanonical) {
+              var cLink = el("link");
+              cLink.rel = "canonical";
+              cLink.href = resolvedCanonical;
+              document.head.appendChild(cLink);
+            }
           }
 
-          // e) Open Graph (og:title, og:description, og:image)
-          if (cfg.ogTitle && !document.querySelector('meta[property="og:title"]')) {
+          // e) Open Graph (og:type, og:url, og:title, og:description, og:image)
+          if (!document.querySelector('meta[property="og:type"]')) {
+            var ogType = el("meta");
+            ogType.setAttribute("property", "og:type");
+            ogType.content = "website";
+            document.head.appendChild(ogType);
+          }
+          if (!document.querySelector('meta[property="og:url"]')) {
+            var ogUrl = el("meta");
+            ogUrl.setAttribute("property", "og:url");
+            ogUrl.content = location.origin + location.pathname;
+            document.head.appendChild(ogUrl);
+          }
+          if (isHome && cfg.ogTitle && !document.querySelector('meta[property="og:title"]')) {
             var ogT = el("meta");
             ogT.setAttribute("property", "og:title");
             ogT.content = cfg.ogTitle;
             document.head.appendChild(ogT);
           }
-          if (cfg.ogDescription && !document.querySelector('meta[property="og:description"]')) {
+          if (isHome && cfg.ogDescription && !document.querySelector('meta[property="og:description"]')) {
             var ogD = el("meta");
             ogD.setAttribute("property", "og:description");
             ogD.content = cfg.ogDescription;
             document.head.appendChild(ogD);
           }
-          if (cfg.avatarUrl && !document.querySelector('meta[property="og:image"]')) {
+          if (cfg.seoImageUrl && !document.querySelector('meta[property="og:image"]')) {
             var ogI = el("meta");
             ogI.setAttribute("property", "og:image");
-            ogI.content = cfg.avatarUrl;
+            ogI.content = cfg.seoImageUrl;
             document.head.appendChild(ogI);
           }
 
-          // Geo Meta Tags (falls Koordinaten / Ort vorhanden)
+          // Geo Meta Tags (nur passend zu Adresse/PLZ statt pauschal DE-NI)
           if (cfg.geo && cfg.geo.latitude && cfg.geo.longitude) {
             if (!document.querySelector('meta[name="geo.position"]')) {
               var mPos = el("meta");
@@ -3751,10 +3976,10 @@ if (cfg.cookieBannerEnabled) {
               document.head.appendChild(mIcbm);
             }
           }
-          if (!document.querySelector('meta[name="geo.region"]')) {
+          if (cfg.geoRegion && !document.querySelector('meta[name="geo.region"]')) {
             var mReg = el("meta");
             mReg.name = "geo.region";
-            mReg.content = "DE-NI";
+            mReg.content = cfg.geoRegion;
             document.head.appendChild(mReg);
           }
           var placeNameVal = cfg.addressLocality || (Array.isArray(cfg.areaServed) && cfg.areaServed.length > 0 ? cfg.areaServed[0] : "");

@@ -2022,6 +2022,22 @@
               <small>Wenn aktiv, ist Tracking automatisch im Snippet enthalten (track.js). DSGVO: nur mit Zustimmung
                 nutzen.</small>
             </div>
+
+            <div id="seoStatusBox"
+              style="margin-top: 8px; background: rgba(15,23,42,0.45); padding: 14px; border-radius: 12px; border: 1px solid var(--border-subtle);">
+              <div style="display:flex; justify-content:space-between; align-items:center; gap:10px; margin-bottom:8px;">
+                <div>
+                  <div style="font-weight:600; font-size:14px; color:var(--text-main);">SEO &amp; Schema.org Status</div>
+                  <div id="seoStatusSummary" style="font-size:12px; color:var(--text-muted); margin-top:2px;">
+                    Wird beim Speichern automatisch per KI erstellt.
+                  </div>
+                </div>
+                <button type="button" class="btn btn-ghost" id="btnRegenerateSeo" style="padding:6px 10px; font-size:12px; display:none;">
+                  🔄 SEO neu generieren
+                </button>
+              </div>
+              <div id="seoStatusDetails" style="display:none; font-size:12px; color:var(--text-muted); line-height:1.5; border-top:1px solid rgba(148,163,184,0.16); padding-top:8px;"></div>
+            </div>
           </div>
 
           <div class="actions">
@@ -2341,7 +2357,7 @@
         if (token) headers["Authorization"] = "Bearer " + token;
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 8000);
+        const timer = setTimeout(() => controller.abort(), 25000);
 
         try {
           const res = await fetch(API_BASE + path, Object.assign({}, options || {}, {
@@ -2585,7 +2601,6 @@
         const suggestions = [
           city,
           "Region " + city,
-          "Landkreis " + city,
           "Umkreis " + city + " (30 km)"
         ].filter(s => !currentAreaTags.includes(s));
 
@@ -2606,6 +2621,92 @@
           btn.onclick = () => addAreaTag(sug);
           sugBox.appendChild(btn);
         });
+      }
+
+      function renderSeoStatus(bot, liveCfg) {
+        const sumEl = document.getElementById("seoStatusSummary");
+        const detEl = document.getElementById("seoStatusDetails");
+        const regenBtn = document.getElementById("btnRegenerateSeo");
+        if (!sumEl || !detEl) return;
+
+        if (!bot || bot.__isDraft || !bot.tenantId) {
+          sumEl.textContent = "Wird beim ersten Speichern automatisch per KI erstellt.";
+          detEl.style.display = "none";
+          detEl.textContent = "";
+          if (regenBtn) regenBtn.style.display = "none";
+          return;
+        }
+
+        if (regenBtn) regenBtn.style.display = "inline-flex";
+
+        const values = bot.values || {};
+        const prev = liveCfg || values.seoPreview || null;
+        if (!prev) {
+          sumEl.textContent = "Lade Live-SEO-Status …";
+          detEl.style.display = "none";
+          fetch(API_BASE + "/public-config?tenantId=" + encodeURIComponent(bot.tenantId))
+            .then(r => r.json())
+            .then(d => {
+              if (d && d.ok && getActiveBot()?.tenantId === bot.tenantId) {
+                let bType = "LocalBusiness";
+                let faqCount = 0;
+                let serviceCount = 0;
+                try {
+                  const sd = typeof d.structuredData === "string" ? JSON.parse(d.structuredData) : d.structuredData;
+                  const graph = Array.isArray(sd && sd["@graph"]) ? sd["@graph"] : [sd];
+                  const org = graph.find(n => n && n["@type"] && n["@type"] !== "FAQPage");
+                  if (org) {
+                    bType = Array.isArray(org["@type"]) ? org["@type"][0] : org["@type"];
+                    if (org.hasOfferCatalog && Array.isArray(org.hasOfferCatalog.itemListElement)) {
+                      serviceCount = org.hasOfferCatalog.itemListElement.length;
+                    }
+                  }
+                  const faqNode = graph.find(n => n && n["@type"] === "FAQPage");
+                  if (faqNode && Array.isArray(faqNode.mainEntity)) {
+                    faqCount = faqNode.mainEntity.length;
+                  }
+                } catch {}
+                renderSeoStatus(bot, {
+                  metaDescription: d.metaDescription || "",
+                  keywords: d.keywords || "",
+                  canonicalUrl: d.canonicalUrl || "",
+                  seoImageUrl: d.seoImageUrl || "",
+                  faqCount,
+                  serviceCount,
+                  businessType: bType,
+                  aiGeneratedOk: Boolean(d.metaDescription && ((faqCount > 0) || d.keywords))
+                });
+              }
+            })
+            .catch(() => {
+              sumEl.textContent = "Live-SEO-Status konnte gerade nicht geladen werden.";
+            });
+          return;
+        }
+
+        const desc = (prev.metaDescription || "").trim();
+        const kwCount = prev.keywords ? String(prev.keywords).split(",").map(s => s.trim()).filter(Boolean).length : 0;
+        const ok = Boolean(desc && (prev.aiGeneratedOk !== false));
+        sumEl.innerHTML = ok
+          ? '<span style="color:#34d399;font-weight:600;">● KI-SEO &amp; Schema aktiv</span> (' + (prev.businessType || "LocalBusiness") + ')'
+          : '<span style="color:#fbbf24;font-weight:600;">● SEO unvollständig</span> — bitte einmal neu generieren';
+
+        detEl.innerHTML = "";
+        const rows = [
+          ["Meta-Description", desc ? (desc.length > 155 ? desc.slice(0, 152) + "…" : desc) + " (" + desc.length + " Z.)" : "Fehlt"],
+          ["Keywords / FAQs / Leistungen", kwCount + " Keywords · " + (prev.faqCount ?? 0) + " FAQs · " + (prev.serviceCount ?? 0) + " Leistungen"],
+          ["Canonical &amp; Vorschaubild", (prev.canonicalUrl || "—") + (prev.seoImageUrl ? " · Bild aktiv" : " · Ohne Bild (kein 404)")]
+        ];
+        rows.forEach(([k, v]) => {
+          const line = document.createElement("div");
+          const strong = document.createElement("strong");
+          strong.style.color = "var(--text-main)";
+          strong.innerHTML = k + ": ";
+          line.appendChild(strong);
+          line.appendChild(document.createTextNode(v));
+          detEl.appendChild(line);
+        });
+        detEl.style.display = "block";
       }
 
       function loadBotIntoForm(bot) {
@@ -2734,6 +2835,7 @@
 
         toggleDynamicFields(); // Blendet Felder ein/aus
         renderProductLinksTags(); // Tags neu zeichnen
+        renderSeoStatus(bot);
       }
 
       function toggleDynamicFields() {
@@ -2889,12 +2991,18 @@
         });
         // ---------------------------------------------
 
+        let rawWebsiteUrl = $("websiteUrl").value.trim();
+        if (rawWebsiteUrl && !/^https?:\/\//i.test(rawWebsiteUrl) && rawWebsiteUrl.includes(".")) {
+          rawWebsiteUrl = "https://" + rawWebsiteUrl.replace(/^\/+/, "");
+          $("websiteUrl").value = rawWebsiteUrl;
+        }
+
         return {
           projectName: $("projectName").value.trim(),
           companyName: $("companyName").value.trim(),
           industry: $("industry").value.trim(),
           language: $("language").value,
-          websiteUrl: $("websiteUrl").value.trim(),
+          websiteUrl: rawWebsiteUrl,
           notifyName: $("notifyName").value.trim(),
           notifyEmail: $("notifyEmail").value.trim(),
           publicEmail: $("publicEmail").value.trim(),
@@ -3699,7 +3807,10 @@
 
       async function deleteAsset(endpointPath, tenantId) {
         if (!tenantId) throw new Error("tenantId fehlt.");
-        const res = await fetch(WORKER_BASE_URL + endpointPath + "?tenantId=" + encodeURIComponent(tenantId), { method: "POST" });
+        const headers = {};
+        const token = getToken();
+        if (token) headers["Authorization"] = "Bearer " + token;
+        const res = await fetch(WORKER_BASE_URL + endpointPath + "?tenantId=" + encodeURIComponent(tenantId), { method: "POST", headers });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data || !data.ok) {
           throw new Error((data && (data.error || data.details)) ? String(data.error || data.details) : ("Löschen fehlgeschlagen. (" + res.status + ")"));
@@ -3716,8 +3827,11 @@
 
         const fd = new FormData();
         fd.append("file", file);
+        const headers = {};
+        const token = getToken();
+        if (token) headers["Authorization"] = "Bearer " + token;
 
-        const res = await fetch(WORKER_BASE_URL + endpointPath + "?tenantId=" + encodeURIComponent(tenantId), { method: "POST", body: fd });
+        const res = await fetch(WORKER_BASE_URL + endpointPath + "?tenantId=" + encodeURIComponent(tenantId), { method: "POST", headers, body: fd });
         if (res.status === 409) throw new Error("Bitte erst das aktuelle Bild löschen (×), dann kannst du ein neues hochladen.");
 
         const data = await res.json().catch(() => ({}));
@@ -4030,6 +4144,8 @@
         // ✅ Nur updaten, wenn es ein gespeicherter Bot ist (kein Draft)
         if (existingTenantId && !activeBot.__isDraft) {
           payload.tenantId = existingTenantId;
+        } else if (existingTenantId && activeBot.__isDraft) {
+          payload.draftTenantId = existingTenantId;
         }
 
 
@@ -4061,6 +4177,9 @@
           botToSave.tenantId = tenantId;
           botToSave.iframeCode = iframeCode;
           botToSave.values = Object.assign({}, (activeBot.values || {}), values);
+          if (typeof data.logoUrl === "string") botToSave.values.logoUrl = data.logoUrl;
+          if (typeof data.avatarUrl === "string" && data.avatarUrl) botToSave.values.avatarUrl = data.avatarUrl;
+          if (data.seoPreview) botToSave.values.seoPreview = data.seoPreview;
           botToSave.label = values.projectName || values.botName || values.companyName || botToSave.label || "Chatbot";
 
           // 3) In DB speichern
@@ -4096,6 +4215,42 @@
           btnSave.innerHTML = '<span class="icon">✨</span> Speichern & Iframe erzeugen';
         }
       });
+
+      const btnRegenerateSeo = document.getElementById("btnRegenerateSeo");
+      if (btnRegenerateSeo) {
+        btnRegenerateSeo.addEventListener("click", async () => {
+          const activeBot = getActiveBot();
+          if (!activeBot || activeBot.__isDraft || !activeBot.tenantId) {
+            return setStatus("Bitte zuerst speichern, bevor das SEO-Profil neu generiert wird.", "error");
+          }
+          btnRegenerateSeo.disabled = true;
+          btnRegenerateSeo.textContent = "⏳ Generiere …";
+          setStatus("Erstelle frisches KI-SEO- & Schema.org-Profil …", "");
+          try {
+            const { res, data } = await apiFetch("/regenerate-profile", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ tenantId: activeBot.tenantId }),
+              cache: "no-store"
+            });
+            if (!res.ok || !data || !data.ok) {
+              throw new Error((data && data.error) ? data.error : ("Fehler (" + res.status + ")"));
+            }
+            activeBot.values = Object.assign({}, activeBot.values || {}, { seoPreview: data.seoPreview || null });
+            if (activeBot.id) {
+              await saveBotToServer(activeBot);
+            }
+            renderSeoStatus(activeBot, data.seoPreview || null);
+            setStatus("SEO- & Schema.org-Profil wurde erfolgreich neu generiert.", "ok");
+          } catch (err) {
+            console.error(err);
+            setStatus("SEO-Regenerierung fehlgeschlagen: " + (err && err.message ? err.message : "Unbekannt"), "error");
+          } finally {
+            btnRegenerateSeo.disabled = false;
+            btnRegenerateSeo.textContent = "🔄 SEO neu generieren";
+          }
+        });
+      }
 
       btnCopyIframe.addEventListener("click", async () => {
         const code = iframeCodeEl.value;

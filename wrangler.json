@@ -1,6 +1,17 @@
 {
   "name": "spring-silence-1bfd",
   "compatibility_date": "2026-05-11",
+  "workers_dev": true,
+  "routes": [
+    {
+      "pattern": "scholz-friese-chatbot.de",
+      "custom_domain": true
+    },
+    {
+      "pattern": "www.scholz-friese-chatbot.de",
+      "custom_domain": true
+    }
+  ],
   "assets": {
     "directory": "./public"
   }
