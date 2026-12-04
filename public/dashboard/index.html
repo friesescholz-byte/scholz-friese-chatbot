@@ -2357,7 +2357,8 @@
         if (token) headers["Authorization"] = "Bearer " + token;
 
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 25000);
+        const timeoutMs = (options && options.timeoutMs) ? options.timeoutMs : 25000;
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
 
         try {
           const res = await fetch(API_BASE + path, Object.assign({}, options || {}, {
@@ -2692,9 +2693,11 @@
           : '<span style="color:#fbbf24;font-weight:600;">● SEO unvollständig</span> — bitte einmal neu generieren';
 
         detEl.innerHTML = "";
+        const faqNum = prev.faqCount ?? prev.faqsCount ?? 0;
+        const svcNum = prev.serviceCount ?? prev.servicesCount ?? 0;
         const rows = [
           ["Meta-Description", desc ? (desc.length > 155 ? desc.slice(0, 152) + "…" : desc) + " (" + desc.length + " Z.)" : "Fehlt"],
-          ["Keywords / FAQs / Leistungen", kwCount + " Keywords · " + (prev.faqCount ?? 0) + " FAQs · " + (prev.serviceCount ?? 0) + " Leistungen"],
+          ["Keywords / FAQs / Leistungen", kwCount + " Keywords · " + faqNum + " FAQs · " + svcNum + " Leistungen"],
           ["Canonical &amp; Vorschaubild", (prev.canonicalUrl || "—") + (prev.seoImageUrl ? " · Bild aktiv" : " · Ohne Bild (kein 404)")]
         ];
         rows.forEach(([k, v]) => {
@@ -4155,7 +4158,8 @@
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify(payload),
-            cache: "no-store"
+            cache: "no-store",
+            timeoutMs: 60000
           });
 
           if (!res.ok || !data || !data.ok) {
@@ -4209,7 +4213,10 @@
           await refreshAnalyticsForActiveBot();
         } catch (err) {
           console.error(err);
-          setStatus("Beim Speichern ist ein Fehler aufgetreten. Bitte versuch es später erneut.", "error");
+          const msg = (err && err.name === "AbortError")
+            ? "Zeitüberschreitung beim Speichern/KI-Profil (bitte nochmal versuchen)."
+            : ("Beim Speichern ist ein Fehler aufgetreten: " + (err && err.message ? err.message : "Bitte versuch es später erneut."));
+          setStatus(msg, "error");
         } finally {
           btnSave.disabled = false;
           btnSave.innerHTML = '<span class="icon">✨</span> Speichern & Iframe erzeugen';
@@ -4231,7 +4238,8 @@
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ tenantId: activeBot.tenantId }),
-              cache: "no-store"
+              cache: "no-store",
+              timeoutMs: 60000
             });
             if (!res.ok || !data || !data.ok) {
               throw new Error((data && data.error) ? data.error : ("Fehler (" + res.status + ")"));

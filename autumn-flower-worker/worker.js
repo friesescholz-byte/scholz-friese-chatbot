@@ -230,7 +230,9 @@ async function getUrlsFromSitemap(baseUrl, maxUrls = 4) {
     const urlObj = new URL(safeBase);
     const sitemapUrl = urlObj.origin + "/sitemap.xml";
     let urls = [safeBase];
-    const res = await fetch(sitemapUrl);
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), 4000);
+    const res = await fetch(sitemapUrl, { signal: ctrl.signal }).finally(() => clearTimeout(tid));
     if (res.ok) {
       const text = await res.text();
       const matches = [...text.matchAll(/<loc>(.*?)<\/loc>/gi)];
@@ -415,7 +417,7 @@ async function generateTenantProfileWithAI(env, tenant) {
 {
   "knowledgeText": "8-15 factual sentences summarizing services, location, opening hours and contact options (max 3000 chars)",
   "services": [ { "key": "slug", "title": "Service Name", "aliases": ["synonym"], "followups": ["Helpful follow-up question?"] } ],
-  "faqs": [ { "id": "faq_1", "patterns": ["Full user question?"], "answer": "Concrete factual answer using real contact details." } ],
+  "faqs": [ { "id": "faq_1", "patterns": ["Full user question?"], "answer": "Concrete factual answer using real details from INFO (no placeholders!)." } ], /* generate 5-7 separate FAQ objects covering services, process, booking, hours, location */
   "companyTerms": ["5-8 specific industry + local SEO keywords"],
   "greetingMessage": "Friendly 1-2 sentence chatbot greeting",
   "businessType": "Specific Schema.org @type e.g. Restaurant, Hotel, Dentist, FuneralHome, HVACBusiness, AutoRepair, Store, LegalService, Organization or LocalBusiness",
@@ -431,7 +433,7 @@ INFO:\n` + companyInfo
 {
   "knowledgeText": "8-15 sachliche Sätze über Leistungen, Standort, Öffnungszeiten und Kontaktwege (max 3000 Zeichen)",
   "services": [ { "key": "slug", "title": "Leistungsname", "aliases": ["Suchbegriff"], "followups": ["Rückfrage?"] } ],
-  "faqs": [ { "id": "faq_1", "patterns": ["Echte Kundenfrage?"], "answer": "Konkrete Antwort nur mit echten Daten (keine Platzhalter!)." } ],
+  "faqs": [ { "id": "faq_1", "patterns": ["Echte Kundenfrage?"], "answer": "Konkrete Antwort nur mit echten Daten aus INFO (keine Platzhalter!)." } ], /* erzeuge 5-7 separate FAQ-Objekte zu Leistungen, Ablauf, Besonderheiten, Öffnungszeiten, Termin/Kontakt, Standort */
   "companyTerms": ["5-8 präzise Branchen- und Local-SEO-Keywords"],
   "greetingMessage": "Freundliche Begrüßung in 1-2 Sätzen",
   "businessType": "Spezifischster Schema.org @type z.B. Restaurant, Hotel, Dentist, FuneralHome, HVACBusiness, AutoRepair, HairSalon, HealthAndBeautyBusiness, LegalService, HomeAndConstructionBusiness, Organization oder LocalBusiness",
@@ -445,8 +447,8 @@ INFO:\n` + companyInfo
 INFO:\n` + companyInfo;
 
   const attempts = [
-    { max_tokens: 1800, temperature: 0.2, useJsonMode: true, prompt: userPrompt },
-    { max_tokens: 1500, temperature: 0.1, useJsonMode: true, prompt: userPrompt.slice(0, 6000) }
+    { max_tokens: 2400, temperature: 0.2, useJsonMode: true, prompt: userPrompt },
+    { max_tokens: 1800, temperature: 0.1, useJsonMode: true, prompt: userPrompt.slice(0, 6000) }
   ];
 
   for (const att of attempts) {
@@ -3323,7 +3325,10 @@ var worker_default = {
             metaDescription: generatedProfile.seo?.metaDescription || "",
             canonicalUrl: generatedProfile.seo?.canonicalUrl || "",
             keywords: generatedProfile.companyTerms || [],
-            faqsCount: (generatedProfile.faqs || []).length
+            faqCount: (generatedProfile.faqs || []).length,
+            faqsCount: (generatedProfile.faqs || []).length,
+            serviceCount: (generatedProfile.services || []).length,
+            servicesCount: (generatedProfile.services || []).length
           }
         }, 200, null, request);
       } catch (e) {
@@ -3366,7 +3371,10 @@ var worker_default = {
             metaDescription: safeProfile.seo?.metaDescription || "",
             canonicalUrl: safeProfile.seo?.canonicalUrl || "",
             keywords: safeProfile.companyTerms || [],
-            faqsCount: (safeProfile.faqs || []).length
+            faqCount: (safeProfile.faqs || []).length,
+            faqsCount: (safeProfile.faqs || []).length,
+            serviceCount: (safeProfile.services || []).length,
+            servicesCount: (safeProfile.services || []).length
           }
         }, 200, null, request);
       } catch (e) {
